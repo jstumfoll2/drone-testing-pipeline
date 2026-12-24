@@ -33,6 +33,8 @@ scripts/
   setup_px4.sh          Clone and build PX4 SITL at the pinned version
   bootstrap_ws.sh       Import sources, rosdep, colcon build
   smoke_test.sh         Gate 0: take off over the marker and see it
+  dtp_container.sh      Run everything in the image with Podman or Docker
+  rocky9/host_setup.sh  Prepare a Rocky/RHEL 9 host
 drone_ws/src/
   dtp_perception/       ArUco marker detector (ROS-free core + rclpy node)
   dtp_test/             Scenarios, landing metrics, smoke flight runner
@@ -49,6 +51,14 @@ image builds PX4 SITL and the post-create step builds the workspace. Then:
 source drone_ws/install/setup.bash
 ros2 launch dtp_bringup sim.launch.py            # Gazebo GUI, aruco world
 scripts/smoke_test.sh                             # headless Gate 0 check
+```
+
+On any other Linux host, including Rocky/RHEL 9 with Podman, run the same
+image from the command line; see [docs/ROCKY9.md](docs/ROCKY9.md):
+
+```bash
+scripts/rocky9/host_setup.sh      # Rocky/RHEL 9 only: Podman, groups, lingering
+scripts/dtp_container.sh all      # build image + workspace, run tests and the smoke test
 ```
 
 Without the container, on Ubuntu 24.04 with ROS 2 Jazzy installed:
