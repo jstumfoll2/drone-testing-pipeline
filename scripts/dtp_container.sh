@@ -23,6 +23,7 @@
 #   DTP_GPU        auto | nvidia | dri | none (default: auto)
 #   DTP_DISPLAY    auto | 1 | 0: share the host X11/XWayland display (default: auto)
 #   DTP_BASE_IMAGE override the Dockerfile's base image (e.g. a registry mirror)
+#   DTP_RUN_ARGS   extra arguments for `run` when the container is created
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -166,6 +167,10 @@ cmd_up() {
     selinux_enforcing && args+=(--security-opt label=disable)
   fi
 
+  if [[ -n "${DTP_RUN_ARGS:-}" ]]; then
+    local extra; read -r -a extra <<<"$DTP_RUN_ARGS"; args+=("${extra[@]}")
+  fi
+
   log "creating $NAME (engine=$ENGINE gpu=$gpu display=$(use_display && echo yes || echo no))"
   "$ENGINE" run "${args[@]}" "$IMAGE" sleep infinity >/dev/null
 }
@@ -186,9 +191,12 @@ cmd_bootstrap() { ensure_up; in_container "bash scripts/bootstrap_ws.sh $*"; }
 
 cmd_test() {
   ensure_up
+  # PYTHONNOUSERSITE: PX4's setup pip-installs NumPy 2 into ~/.local, which
+  # breaks the system OpenCV (built against NumPy 1). colcon test needs it too.
   in_container "set -e
-    (cd drone_ws/src/dtp_perception && PYTHONNOUSERSITE=1 python3 -m pytest -q test)
-    (cd drone_ws/src/dtp_test && PYTHONNOUSERSITE=1 python3 -m pytest -q test)
+    export PYTHONNOUSERSITE=1
+    (cd drone_ws/src/dtp_perception && python3 -m pytest -q test)
+    (cd drone_ws/src/dtp_test && python3 -m pytest -q test)
     source /opt/ros/jazzy/setup.bash
     cd drone_ws
     colcon test --packages-select dtp_perception dtp_test dtp_bringup --event-handlers console_direct+
@@ -238,6 +246,6 @@ case "$cmd" in
   all)       cmd_build; cmd_up; cmd_bootstrap; cmd_test; cmd_smoke "${1:-300}" ;;
   down)      container_exists && "$ENGINE" rm -f "$NAME" >/dev/null; log "removed $NAME" ;;
   doctor)    cmd_doctor ;;
-  ""|-h|--help|help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' ;;
+  ""|-h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $cmd (try --help)" ;;
 esac
