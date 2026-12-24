@@ -29,11 +29,11 @@ scripts/dtp_container.sh all            # image, workspace build, tests, headles
 
 | Command | What it does | Time on a small PC |
 |---|---|---|
-| `build` | Builds the image, including PX4 SITL | 30-90 min, once |
+| `build` | Builds the image, including PX4 SITL | 15-90 min, once |
 | `up` | Starts the long-lived `dtp` container | seconds |
 | `bootstrap` | `colcon build` of the workspace (output lands in `drone_ws/` on the host) | 5-15 min |
 | `test` | Pure-Python unit tests and `colcon test` | 1 min |
-| `smoke [timeout]` | Gate 0: PX4 + Gazebo headless, take off over the marker, detect it | 2-5 min |
+| `smoke [timeout]` | Gate 0: PX4 + Gazebo headless, take off over the marker, detect it (default timeout 400 s; start-up alone takes about 3 min on 3 cores) | 4-7 min |
 
 Logs from the smoke test are in `results/smoke/` on the host.
 
@@ -62,10 +62,14 @@ so re-run `bootstrap` (or `colcon build` in `shell`) after changes.
   `--security-opt label=disable`, because SELinux otherwise blocks the X11
   socket.
 - **firewalld.** ROS 2 discovery is kept on this host
-  (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`), so the default firewall
-  rules don't interfere. Set `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` and open
-  the DDS ports if you later want a second machine (a Jetson, a ground
-  station) to see the graph.
+  (`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`) and Gazebo's transport on
+  loopback (`GZ_IP=127.0.0.1`), so the default `public` zone doesn't
+  interfere. Without `GZ_IP`, gz-transport sends its discovery multicast
+  (UDP 10317/10318) over the LAN interface, firewalld drops it, and some
+  Gazebo topics never connect: on rtbox the drone flew but the camera's
+  `camera_info` never arrived, so no marker was detected. Set
+  `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET`, unset `GZ_IP` and open the ports
+  if you later want a second machine (a Jetson, a ground station) on the graph.
 - **Graphics.** With an NVIDIA GPU and the container toolkit it uses CDI
   (`--device nvidia.com/gpu=all`). With integrated Intel/AMD graphics it
   passes `/dev/dri`. With neither, it renders with Mesa's llvmpipe on the

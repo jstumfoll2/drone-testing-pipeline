@@ -8,7 +8,7 @@
 #   up           Create and start the long-lived dev container (idempotent)
 #   bootstrap    Build the colcon workspace inside the container
 #   test         Unit tests plus colcon test inside the container
-#   smoke [s]    Headless Gate 0 smoke test (default timeout 300 s)
+#   smoke [s]    Headless Gate 0 smoke test (default timeout 400 s)
 #   sim [args]   Gazebo GUI + PX4 + nodes; extra args go to sim.launch.py
 #   shell        Interactive shell in the container
 #   exec CMD...  Run a command in the container
@@ -136,6 +136,10 @@ cmd_up() {
     # Keep ROS 2 discovery on this host, so firewalld on the host interface
     # does not get in the way and other machines' ROS graphs stay out.
     -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+    # Same for Gazebo: gz-transport otherwise picks the LAN interface for its
+    # discovery multicast (UDP 10317/10318), which firewalld drops on Rocky.
+    # Then some gz topics connect and others (camera_info) never do.
+    -e GZ_IP=127.0.0.1
   )
   if is_podman && is_rootless; then
     # Map the host user to the image's `ubuntu` user (uid 1000), so files in
@@ -205,7 +209,7 @@ cmd_test() {
 
 cmd_smoke() {
   ensure_up
-  in_container "$gl_env; bash scripts/smoke_test.sh ${1:-300}"
+  in_container "$gl_env; bash scripts/smoke_test.sh ${1:-400}"
 }
 
 cmd_sim() {
@@ -243,7 +247,7 @@ case "$cmd" in
   sim)       cmd_sim "$@" ;;
   shell)     ensure_up; "$ENGINE" exec -it "$NAME" bash -l ;;
   exec)      ensure_up; in_container "$@" ;;
-  all)       cmd_build; cmd_up; cmd_bootstrap; cmd_test; cmd_smoke "${1:-300}" ;;
+  all)       cmd_build; cmd_up; cmd_bootstrap; cmd_test; cmd_smoke "${1:-400}" ;;
   down)      container_exists && "$ENGINE" rm -f "$NAME" >/dev/null; log "removed $NAME" ;;
   doctor)    cmd_doctor ;;
   ""|-h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
