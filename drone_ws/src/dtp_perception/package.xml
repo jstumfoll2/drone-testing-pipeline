@@ -4,7 +4,7 @@
   <name>dtp_perception</name>
   <version>0.1.0</version>
   <description>Landing-marker perception (ArUco, V1) for the drone testing pipeline.</description>
-  <maintainer email="j.stumfoll@gmail.com">Jason Stumfoll</maintainer>
+  <maintainer email="100043919+jstumfoll2@users.noreply.github.com">Jason Stumfoll</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>rclpy</exec_depend>

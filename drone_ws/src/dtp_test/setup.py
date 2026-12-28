@@ -16,7 +16,7 @@ setup(
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="Jason Stumfoll",
-    maintainer_email="j.stumfoll@gmail.com",
+    maintainer_email="100043919+jstumfoll2@users.noreply.github.com",
     description="Scenario definitions, metrics and test runners for the drone testing pipeline.",
     license="Apache-2.0",
     tests_require=["pytest"],
