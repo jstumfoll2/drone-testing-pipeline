@@ -45,6 +45,9 @@ runs:
       shell: bash
       env:
         PX4_NO_BUILD: ${{ inputs.px4-build == 'true' && '0' || '1' }}
+        # PX4's ubuntu.sh pip-installs into the user site; a caller's
+        # PYTHONNOUSERSITE=1 would send pip to the read-only system site.
+        PYTHONNOUSERSITE: ""
       run: |
         source /opt/ros/jazzy/setup.bash
         bash scripts/setup_px4.sh ~/PX4-Autopilot
