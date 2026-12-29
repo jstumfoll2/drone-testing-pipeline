@@ -20,12 +20,14 @@ Timeouts, or losing the marker during descent, end in a failsafe landing.
 | V2 | TPH-YOLO detector + EGO-Planner | ArUco with an enhanced front end (CLAHE, denoise, 2x pass) + a local, short-memory voxel map from the forward depth camera and budgeted 3D A* (`LocalAStarPlanner`) |
 | V3 | TPH-YOLO + OctoMap + RRT* | Same detector + a persistent global log-odds voxel map and RRT* with shortcutting (`GlobalRRTStarPlanner`) |
 
-Substitutions, and why: EGO-Planner and OctoMap have no maintained ROS 2 Jazzy
-releases, and the TPH-YOLO weights were never published, so the planners are
-small Python re-implementations of the same ideas (local reactive vs. global
-persistent map) and the learned detector is replaced by a stronger classical
-front end. The paper's detector false-negative rates were already low (4% V1
-vs. 2-2.7% V2/V3); the planner is what separates the versions.
+Substitutions, and why: EGO-Planner is a ROS 1 project without an official
+ROS 2 release, and the TPH-YOLO weights used in the paper were not published.
+The planners are therefore small Python re-implementations of the two ideas
+being compared (a local, reactive map vs. a global, persistent map), which also
+keeps every run cheap enough for CI. The learned detector is replaced by a
+stronger classical front end. The paper's detector false-negative rates were
+already low (4% for V1, 2-2.7% for V2/V3); the planner is what separates the
+versions.
 
 ## Vehicle and sensors
 
