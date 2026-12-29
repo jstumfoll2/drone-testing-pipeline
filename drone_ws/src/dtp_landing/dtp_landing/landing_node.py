@@ -55,6 +55,15 @@ def _px4_qos():
                       history=HistoryPolicy.KEEP_LAST, depth=5)
 
 
+def _stats_ms(xs):
+    """mean / p95 / max in milliseconds of a list of seconds (None if empty)."""
+    if not xs:
+        return None
+    v = sorted(xs)
+    return {"n": len(v), "mean": round(1000 * sum(v) / len(v), 1),
+            "p95": round(1000 * v[int(0.95 * (len(v) - 1))], 1), "max": round(1000 * v[-1], 1)}
+
+
 class LandingNode(Node):
     def __init__(self) -> None:
         super().__init__("landing")
@@ -115,6 +124,9 @@ class LandingNode(Node):
         self.finished = False
         self.last_state = None
         self.detections = 0
+        self.det_ages: list = []
+        self.tick_periods: list = []
+        self.last_tick_t = None
         self.max_alt = 0.0
         self.t_start: float | None = None
         self.pose_lookups = 0
@@ -228,6 +240,7 @@ class LandingNode(Node):
         if self.pos is None or not msg.poses:
             return
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.det_ages.append(self._now() - t)  # capture -> landing node, incl. detector time
         q, pos = self._pose_at(t)
         pts = np.array([[p.position.x, p.position.y, p.position.z] for p in msg.poses])
         ned = camera_points_to_ned(pts, DOWN_CAM_OPTICAL_TO_FRD, self.down_offset, q, pos)
@@ -259,6 +272,7 @@ class LandingNode(Node):
         y = (vs - k[1, 2]) / k[1, 1] * z
         pts = np.stack([x, y, z], axis=-1)
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.det_ages.append(self._now() - t)  # capture -> landing node, incl. detector time
         q, pos = self._pose_at(t)
         # Skip frames taken while turning fast: small timing errors then smear the
         # whole frame sideways, and the global map (V3) would keep the ghosts.
@@ -281,6 +295,10 @@ class LandingNode(Node):
     def _tick(self) -> None:
         if self.finished:
             return
+        now_t = self._now()
+        if self.last_tick_t is not None:
+            self.tick_periods.append(now_t - self.last_tick_t)
+        self.last_tick_t = now_t
         s = self.status
         if s is None or self.pos is None:
             self.get_logger().info("waiting for PX4...", throttle_duration_sec=5.0)
@@ -373,6 +391,8 @@ class LandingNode(Node):
                 "name": self.map_planner.name, "plans": self.map_planner.plans,
                 "fallbacks": self.map_planner.fallbacks,
                 "occupied_voxels": len(self.map_planner.map.occupied_keys())},
+            "latency": {"detection_age_ms": _stats_ms(self.det_ages),
+                        "control_period_ms": _stats_ms(self.tick_periods)},
             "duration_s": round(self._now() - (self.t_start or self._now()), 1),
             "log": [[round(t - (self.t_start or 0.0), 1), e] for t, e in self.mission.log],
         }

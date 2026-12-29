@@ -27,6 +27,9 @@ on:
       timeout_s:
         description: Mission timeout per run, sim seconds
         default: "240"
+      hil_profile:
+        description: Simulated-HIL profile (sil, jetson_bench, jetson_degraded, jetson_gps_loss)
+        default: "sil"
 
 concurrency:
   group: landing-campaign
@@ -95,7 +98,8 @@ jobs:
           ros2 run dtp_test campaign run --shard ${{ matrix.shard }} --of 20 \
             --maps ${{ inputs.maps || '10' }} --spm ${{ inputs.scenarios_per_map || '10' }} \
             --runs ${{ inputs.runs || '1' }} --versions ${{ inputs.versions || 'v1,v2,v3' }} \
-            --timeout ${{ inputs.timeout_s || '240' }} --out results/landing
+            --timeout ${{ inputs.timeout_s || '240' }} --hil "${{ inputs.hil_profile || 'sil' }}" \
+            --out results/landing
       - name: Logs of failed infrastructure runs
         if: always()
         run: |

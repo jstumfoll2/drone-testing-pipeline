@@ -41,6 +41,11 @@ REGRESSION_SET = [(0, 0), (0, 7), (1, 4), (2, 3), (3, 5), (6, 9), (7, 2), (8, 5)
 REGRESSION_FLOORS = {"v2": {"min_success": 4}, "v3": {"min_success": 7, "max_collision": 1}}
 
 
+# HIL latency budget, p95 per run (docs/HIL.md): camera capture -> landing node,
+# and the landing node's control period (10 Hz nominal).
+LATENCY_BUDGET_MS = {"detection_age_ms": 200.0, "control_period_ms": 150.0}
+
+
 def jobs(maps: int, spm: int, versions: List[str], runs: int, scenario_set: str = "full"):
     pairs = (REGRESSION_SET if scenario_set == "regression"
              else [(m, s) for m in range(maps) for s in range(spm)])
@@ -61,7 +66,7 @@ def cmd_run(a) -> int:
         if os.path.exists(out) and not a.force:
             continue
         for attempt in range(2):  # retry infrastructure errors once
-            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record)
+            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record, a.hil)
             if "error" not in res:
                 break
         sc = res.get("score", {})
@@ -93,6 +98,7 @@ def aggregate(results: List[dict]) -> dict:
     details: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     errors = defaultdict(int)
     det_fn = defaultdict(lambda: [0, 0])
+    lat = defaultdict(lambda: defaultdict(list))
     for r in results:
         v = r["version"]
         if "error" in r or "score" not in r:
@@ -103,6 +109,9 @@ def aggregate(results: List[dict]) -> dict:
         by_v_cond[v]["adverse" if r.get("adverse") else "normal"].append(sc)
         details[v][f"{sc['outcome']}: {re.sub(r'obstacle [0-9]+ ', '', sc['detail'])}"] += 1
         m = r.get("mission") or {}
+        for key, st in (m.get("latency") or {}).items():
+            if st:
+                lat[v][key].append(st["p95"])
         # Detection false negative: the vehicle reached the search area but never validated a marker.
         log = " ".join(e for _, e in m.get("log", []))
         if "search" in log:
@@ -118,6 +127,10 @@ def aggregate(results: List[dict]) -> dict:
         fn, n = det_fn[v]
         s["detection_fn_pct"] = round(100.0 * fn / n, 2) if n else None
         s["paper"] = PAPER_SIL.get(v)
+        if lat[v]:
+            # median over runs of each run's p95, against the HIL latency budget (docs/HIL.md)
+            s["latency_p95_ms"] = {k: sorted(x)[len(x) // 2] for k, x in lat[v].items()}
+            s["latency_budget_ok"] = all(s["latency_p95_ms"].get(k, 0) <= b for k, b in LATENCY_BUDGET_MS.items())
         summary[v] = s
     return summary
 
@@ -199,6 +212,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--force", action="store_true")
     r.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                    help="record an MCAP flight bag per run")
+    r.add_argument("--hil", default="", help="simulated-HIL profile (preset or JSON); empty = SIL")
     r.add_argument("--set", default="full", choices=["full", "regression"],
                    help="regression = the 8 fixed scenarios checked on landing-code PRs")
     r.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
