@@ -364,7 +364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--map", type=int, default=0)
     ap.add_argument("--scenario", type=int, default=0)
     ap.add_argument("--spec", help="scenario spec JSON instead of --map/--scenario")
-    ap.add_argument("--version", default="v1", choices=["v1", "v2", "v3"])
+    ap.add_argument("--version", default="v1", choices=["v1", "v2", "v3", "pld"], help="pld = PX4 precision-landing baseline")
     ap.add_argument("--run", type=int, default=0, help="repeat index (for the 3 runs per scenario)")
     ap.add_argument("--out", default="results/landing")
     ap.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))

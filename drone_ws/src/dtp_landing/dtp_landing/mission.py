@@ -66,6 +66,10 @@ class MissionConfig:
     stuck_timeout_s: float = 15.0
     max_climb_m: float = 9.0
     estimate_gain: float = 0.35  # low-pass gain for marker position updates
+    # PX4 precision-landing baseline: after validation, hand the marker to PX4's
+    # own precision landing (AUTO_PRECLAND fed by LANDING_TARGET) instead of
+    # descending under our control.
+    precland_handover: bool = False
 
 
 @dataclass
@@ -78,7 +82,7 @@ class Detection:
 class Command:
     """What the state machine wants the vehicle to do this tick."""
 
-    kind: str  # "setpoint" | "land" | "hold" | "done" | "failsafe"
+    kind: str  # "setpoint" | "land" | "precland" | "hold" | "done" | "failsafe"
     position_ned: Optional[np.ndarray] = None
     yaw: float = float("nan")
     note: str = ""
@@ -285,6 +289,9 @@ class Mission:
                     self._marker = centre.copy()
                     self._last_seen_t = t
                     self._step_d = pos[2]
+                    if c.precland_handover:
+                        self._enter(t, State.FINAL, f"marker at N{centre[0]:.2f} E{centre[1]:.2f}, PX4 precland")
+                        return Command("precland", centre.copy())
                     self._enter(t, State.DESCENT, f"marker at N{centre[0]:.2f} E{centre[1]:.2f}")
                     return Command("setpoint", np.array([centre[0], centre[1], pos[2]]))
                 hover = np.array([centre[0], centre[1], self._alt_d(c.search_alt_m)])
@@ -317,7 +324,8 @@ class Mission:
             if landed:
                 self._enter(t, State.LANDED)
                 return Command("done")
-            return Command("land", None if self._marker is None else self._marker.copy())
+            kind = "precland" if c.precland_handover else "land"
+            return Command(kind, None if self._marker is None else self._marker.copy())
 
         return Command("hold", pos)
 

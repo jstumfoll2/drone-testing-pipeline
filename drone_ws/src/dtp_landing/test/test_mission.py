@@ -114,3 +114,26 @@ def test_stuck_recovery_climbs_over():
     cmd, pos = fly(m, [np.array([20.0, 10.0, 0.0])])
     assert cmd.kind == "done", m.log
     assert any("stuck" in e for _, e in m.log)
+
+
+def test_precland_handover_skips_own_descent():
+    m = make(precland_handover=True)
+    pos = np.zeros(3)
+    kinds = set()
+    t = 0.0
+    marker = np.array([20.0, 10.0, 0.0])
+    while t < 200 and m.state != State.FINAL:
+        cmd = m.step(t, pos)
+        kinds.add(cmd.kind)
+        if cmd.position_ned is not None:
+            d = cmd.position_ned - pos
+            n = np.linalg.norm(d)
+            if n > 1e-9:
+                pos = pos + d / n * min(n, 0.4)
+        if -pos[2] > 0.3 and np.linalg.norm(marker[:2] - pos[:2]) < -pos[2]:
+            m.add_detection(t, marker)
+        t += 0.1
+    assert m.state == State.FINAL and State.DESCENT.value not in [e for _, e in m.log]
+    cmd = m.step(t, pos)
+    assert cmd.kind == "precland" and np.allclose(cmd.position_ned[:2], [20, 10], atol=0.3)
+    assert m.step(t + 1, np.array([20.0, 10.0, 0.0]), landed=True).kind == "done"
