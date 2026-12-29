@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from typing import Dict, List, Optional
@@ -85,7 +86,7 @@ def aggregate(results: List[dict]) -> dict:
         sc = r["score"]
         by_v[v].append(sc)
         by_v_cond[v]["adverse" if r.get("adverse") else "normal"].append(sc)
-        details[v][f"{sc['outcome']}: {sc['detail'].split(' (')[0]}"] += 1
+        details[v][f"{sc['outcome']}: {re.sub(r'obstacle [0-9]+ ', '', sc['detail'])}"] += 1
         m = r.get("mission") or {}
         # Detection false negative: the vehicle reached the search area but never validated a marker.
         log = " ".join(e for _, e in m.get("log", []))
