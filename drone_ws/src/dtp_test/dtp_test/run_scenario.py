@@ -85,12 +85,16 @@ class Wind:
     K = 0.5 * 1.225 * 1.0 * 0.07
 
     def __init__(self, world: str, model: str, mean: float, direction: float, gust: float, seed: int):
+        from gz.msgs10.entity_pb2 import Entity
         from gz.msgs10.entity_wrench_pb2 import EntityWrench
         from gz.transport13 import Node
 
         self.EntityWrench = EntityWrench
+        self.Entity = Entity
         self.node = Node()
+        # Persistent wrenches add up in ApplyLinkWrench, so clear before each update.
         self.pub = self.node.advertise(f"/world/{world}/wrench/persistent", EntityWrench)
+        self.clear = self.node.advertise(f"/world/{world}/wrench/clear", Entity)
         self.target = f"{model}::base_link"
         self.mean, self.dir, self.gust = mean, direction, gust
         self.rng = random.Random(seed)
@@ -102,6 +106,10 @@ class Wind:
         self.speed += 0.3 * (self.mean - self.speed) + self.rng.gauss(0.0, self.gust * 0.5)
         self.speed = max(0.0, self.speed)
         f = self.K * self.speed ** 2
+        clr = self.Entity()
+        clr.name = self.target
+        clr.type = 3  # LINK
+        self.clear.publish(clr)
         msg = self.EntityWrench()
         msg.entity.name = self.target
         msg.entity.type = 3  # LINK
@@ -242,9 +250,19 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
         last_wind = 0.0
         stop_reason = "timeout"
         wall_limit = timeout_s * 8 + 300  # guard against a stalled simulator
+        gz_proc = procs[0]
+        last_sim, last_sim_wall = -1.0, time.time()
         while time.time() - started < wall_limit:
             time.sleep(0.25)
             traj, now = gt.snapshot()
+            if gz_proc.poll() is not None:
+                stop_reason = "simulator crashed"
+                break
+            if now != last_sim:
+                last_sim, last_sim_wall = now, time.time()
+            elif time.time() - last_sim_wall > 60 and now > 0:
+                stop_reason = "simulator stalled"
+                break
             if now <= 0:
                 continue
             if sim_start is None:
@@ -282,6 +300,9 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
         landed = bool(traj) and traj[-1][3] < 0.4 and (
             len(traj) < 20 or math.dist(traj[-1][1:], traj[-20][1:]) < 0.2)
         score = score_run(spec, traj, landed, None if mission is None else mission.get("mission_ok"))
+        if stop_reason.startswith("simulator") and score.outcome != "collision":
+            # Physics blew up for a reason other than a collision we can see: not a landing result.
+            result["error"] = f"{stop_reason} at sim {now - (sim_start or now):.1f}s"
         result.update({
             "stop_reason": stop_reason,
             "sim_duration_s": round(now - (sim_start or now), 1),

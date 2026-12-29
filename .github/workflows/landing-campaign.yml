@@ -6,6 +6,10 @@ name: landing-campaign
 # printed to its log and step summary, and uploaded as an artifact.
 
 on:
+  # Pushing a branch named campaign/<anything> runs the default campaign, so a
+  # campaign can run from a branch before this workflow is on main.
+  push:
+    branches: ["campaign/**"]
   workflow_dispatch:
     inputs:
       maps:
@@ -89,9 +93,9 @@ jobs:
           source /opt/ros/jazzy/setup.bash
           source drone_ws/install/setup.bash
           ros2 run dtp_test campaign run --shard ${{ matrix.shard }} --of 20 \
-            --maps ${{ inputs.maps }} --spm ${{ inputs.scenarios_per_map }} \
-            --runs ${{ inputs.runs }} --versions ${{ inputs.versions }} \
-            --timeout ${{ inputs.timeout_s }} --out results/landing
+            --maps ${{ inputs.maps || '10' }} --spm ${{ inputs.scenarios_per_map || '10' }} \
+            --runs ${{ inputs.runs || '1' }} --versions ${{ inputs.versions || 'v1,v2,v3' }} \
+            --timeout ${{ inputs.timeout_s || '240' }} --out results/landing
       - name: Logs of failed infrastructure runs
         if: always()
         run: |
