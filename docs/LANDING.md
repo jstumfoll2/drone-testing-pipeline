@@ -68,3 +68,33 @@ Campaign: `ros2 run dtp_test campaign run --versions v1,v2,v3 --runs 1`, then
 `ros2 run dtp_test campaign aggregate results/landing`. In CI, the
 `landing-campaign` workflow splits the campaign over 20 jobs; start it from the
 Actions tab, or by pushing a `campaign/<name>` branch.
+
+## Flight recording
+
+Add `--record` to `run_scenario` or `campaign run` to record each flight to an
+MCAP bag in `runs/<name>/bag`: landing state and result, marker detections,
+PX4 status, position, attitude, land detection, failsafe flags, battery, GPS,
+IMU, and the setpoints and commands sent to PX4. `--record images` adds the
+down camera and depth frames (about 30 MB per minute). With the stock-world
+launch file, use `ros2 launch dtp_bringup sim.launch.py record:=true`
+(recordings go to `~/dtp_flights`).
+
+Review a recording without re-flying it:
+
+- `ros2 run dtp_test flight_report runs/<name>/bag` prints the landing state
+  timeline, the result, detection rate, PX4 nav-state and failsafe changes, and
+  setpoint tracking error (`--csv`, `--json` write the path and summary).
+- `ros2 bag play runs/<name>/bag` replays it into ROS; Foxglove opens the MCAP
+  file directly.
+
+## Regression set
+
+`dtp_test.campaign.REGRESSION_SET` is 8 fixed scenarios chosen from the first
+campaign because they separate the versions: in that campaign V1 landed 2, V2
+landed 5 and V3 landed all 8. The `landing-regression` workflow flies them with
+every version (recorded) on any pull request that touches the landing,
+perception or scenario code, and fails if V2 lands fewer than 4 or V3 fewer
+than 7 or collides more than once. Locally:
+
+    ros2 run dtp_test campaign run --set regression --out results/regress
+    ros2 run dtp_test campaign check results/regress

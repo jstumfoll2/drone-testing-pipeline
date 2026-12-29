@@ -4,18 +4,25 @@ Starts, in order:
   1. Micro XRCE-DDS Agent (UDP 8888), the PX4 <-> ROS 2 bridge
   2. PX4 SITL + Gazebo Harmonic (`make px4_sitl gz_<vehicle>_<world>`)
   3. ros_gz_bridge: downward camera, camera info, ground-truth poses, clock
-  4. Autonomy nodes (marker detector for now)
+  4. Autonomy nodes: marker detector, and with landing_version:=v1|v2|v3 the
+     landing system flying to target_enu
+  5. With record:=true, an MCAP flight recording (ros2 bag) of the run
 
 Examples:
   ros2 launch dtp_bringup sim.launch.py
   ros2 launch dtp_bringup sim.launch.py scenario:=smoke_aruco headless:=true
   ros2 launch dtp_bringup sim.launch.py world:=windy vehicle:=x500_mono_cam_down
+  ros2 launch dtp_bringup sim.launch.py landing_version:=v1 target_enu:="[0.0, 0.0, 0.0]" record:=true
+
+Scored scenario flights with generated worlds (obstacles, decoys, weather) and
+V2/V3's depth camera use `ros2 run dtp_test run_scenario` instead.
 
 The topic contract (what the autonomy nodes see) is the same for every
 backend; see docs/TOPICS.md.
 """
 
 import os
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -61,7 +68,8 @@ def _scenario_defaults(name: str):
 def _launch_setup(context, *args, **kwargs):
     cfg = {k: LaunchConfiguration(k).perform(context) for k in (
         "scenario", "vehicle", "world", "px4_dir", "headless", "start_agent", "start_px4",
-        "use_sim_time", "camera_gz_topic", "agent_port", "require_gcs")}
+        "use_sim_time", "camera_gz_topic", "agent_port", "require_gcs", "landing_version",
+        "target_enu", "detector", "record", "record_dir")}
     overrides = _scenario_defaults(cfg["scenario"])
     vehicle = overrides.get("vehicle", cfg["vehicle"])
     world = overrides.get("world", cfg["world"])
@@ -126,6 +134,7 @@ def _launch_setup(context, *args, **kwargs):
             "target_id": int(overrides["marker_id"]),
             "dictionary": overrides["dictionary"],
         }
+    marker_overrides["detector"] = cfg["detector"]
     actions.append(Node(
         package="dtp_perception", executable="marker_detector", name="marker_detector",
         output="screen",
@@ -138,8 +147,34 @@ def _launch_setup(context, *args, **kwargs):
             ("image", "/dtp/cam_down/image_raw"),
             ("camera_info", "/dtp/cam_down/camera_info"),
             ("marker_pose", "/dtp/marker/pose"),
+            ("marker_detections", "/dtp/marker/detections"),
             ("debug_image", "/dtp/marker/debug_image"),
         ]))
+
+    version = cfg["landing_version"].lower()
+    if version in ("v1", "v2", "v3"):
+        target = [float(v) for v in cfg["target_enu"].strip("[] ").split(",")]
+        if version != "v1":
+            actions.append(LogInfo(msg=(
+                "[dtp] V2/V3 map obstacles from the forward depth camera (/dtp/cam_fwd/depth); "
+                "stock PX4 vehicles have none, so they fly like V1 here. Use run_scenario for "
+                "obstacle scenarios.")))
+        actions.append(Node(
+            package="dtp_landing", executable="landing", name="landing", output="screen",
+            additional_env={"PYTHONNOUSERSITE": "1"},
+            parameters=[{"version": version, "target_enu": target, "use_sim_time": use_sim_time}]))
+
+    if cfg["record"].lower() == "true":
+        from dtp_test.run_scenario import RECORD_PX4_REGEX, RECORD_TOPICS
+
+        out = os.path.join(os.path.expanduser(cfg["record_dir"]),
+                           time.strftime("flight_%Y%m%d_%H%M%S"))
+        actions.append(ExecuteProcess(
+            cmd=["ros2", "bag", "record", "-s", "mcap", "-o", out, "--regex", RECORD_PX4_REGEX,
+                 "--topics", *RECORD_TOPICS, "/dtp/cam_down/image_raw"]
+            + (["--use-sim-time"] if use_sim_time else []),
+            name="flight_recorder", output="screen"))
+        actions.append(LogInfo(msg=f"[dtp] recording flight to {out} (MCAP)"))
     return actions
 
 
@@ -160,5 +195,14 @@ def generate_launch_description():
                               description="true keeps PX4's GCS-link arming check (use with QGroundControl)"),
         DeclareLaunchArgument("camera_gz_topic", default_value="",
                               description="override the Gazebo camera topic prefix (see `gz topic -l`)"),
+        DeclareLaunchArgument("landing_version", default_value="none",
+                              description="v1|v2|v3 starts the landing system; none = detector only"),
+        DeclareLaunchArgument("target_enu", default_value="[0.0, 0.0, 0.0]",
+                              description="landing site estimate (ENU, m) for the landing system"),
+        DeclareLaunchArgument("detector", default_value="aruco",
+                              description="aruco | learned (CNN candidates + ArUco decode)"),
+        DeclareLaunchArgument("record", default_value="false",
+                              description="true records the flight to an MCAP bag"),
+        DeclareLaunchArgument("record_dir", default_value="~/dtp_flights"),
         OpaqueFunction(function=_launch_setup),
     ])

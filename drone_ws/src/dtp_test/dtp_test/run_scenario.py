@@ -11,6 +11,10 @@ Steps:
      bridge, the marker detector and the landing node for the chosen version.
   3. While it flies: record the ground-truth vehicle pose from Gazebo and apply
      wind (steady plus gusts) as a force on the vehicle.
+  3b. With ``--record``, record the flight to an MCAP bag (runs/<name>/bag):
+     PX4 state, setpoints, detections, landing state and result, optionally
+     the camera images (``--record-images``). Replay with ``ros2 bag play``,
+     inspect in Foxglove, or summarise with ``ros2 run dtp_test flight_report``.
   4. Stop when the landing node reports, on collision, or on timeout (sim time),
      then score the run (``dtp_test.scoring``) and write ``<name>_<version>_r<run>.json``.
 
@@ -36,6 +40,18 @@ from typing import List, Optional
 from dtp_test.scoring import VEHICLE_RADIUS_M, score_run
 from dtp_test.worldgen import (VEHICLE_INSTANCE, ScenarioSpec, generate_scenario,
                                min_obstacle_distance, write_world)
+
+# Topics recorded with --record (the flight record of the paper's data logging step).
+RECORD_TOPICS = [
+    "/clock", "/dtp/landing/state", "/dtp/landing/result", "/dtp/marker/pose",
+    "/dtp/marker/detections", "/dtp/cam_down/camera_info",
+]
+# PX4 topics, with or without a message-version suffix (vehicle_status_v1, ...)
+RECORD_PX4_REGEX = (r"/fmu/(out/(vehicle_status|vehicle_local_position|vehicle_attitude|"
+                    r"vehicle_land_detected|failsafe_flags|battery_status|sensor_combined|"
+                    r"vehicle_gps_position|vehicle_global_position)|"
+                    r"in/(trajectory_setpoint|vehicle_command|offboard_control_mode))(_v[0-9]+)?")
+IMAGE_TOPICS = ["/dtp/cam_down/image_raw", "/dtp/cam_fwd/depth"]
 
 PX4_PARAMS = {
     "NAV_DLL_ACT": 0,  # no GCS in automated runs
@@ -142,7 +158,8 @@ def _stop(procs) -> None:
 
 
 def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: str,
-        timeout_s: float, keep: bool) -> dict:
+        timeout_s: float, keep: bool, record: str = "") -> dict:
+    """``record``: "" (off), "state" (no images) or "images" (also camera and depth frames)."""
     name = f"{spec.name}_{version}_r{run_idx}"
     run_dir = os.path.abspath(os.path.join(out_dir, "runs", name))
     shutil.rmtree(run_dir, ignore_errors=True)
@@ -150,7 +167,7 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
     world_sdf = write_world(spec, run_dir)
     world = spec.world_name
     logs = {k: open(os.path.join(run_dir, f"{k}.log"), "w") for k in
-            ("gz", "px4", "agent", "bridge", "detector", "landing")}
+            ("gz", "px4", "agent", "bridge", "detector", "landing", "record")}
 
     build = os.path.join(px4_dir, "build", "px4_sitl_default")
     env = dict(os.environ)
@@ -244,6 +261,14 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "-p", f"mission_timeout_s:={timeout_s}",
             "-p", f"map_dump_path:={os.path.join(run_dir, 'map.json')}"], logs["landing"], env)
         procs.append(landing)
+        if record:
+            bag = os.path.join(run_dir, "bag")
+            shutil.rmtree(bag, ignore_errors=True)
+            topics = RECORD_TOPICS + (IMAGE_TOPICS if record == "images" else [])
+            procs.append(_spawn(["ros2", "bag", "record", "-s", "mcap", "-o", bag,
+                                 "--use-sim-time", "--regex", RECORD_PX4_REGEX, "--topics", *topics],
+                                logs["record"], env))
+            result["bag"] = bag
 
         # Fly.
         sim_start = None
@@ -345,6 +370,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
     ap.add_argument("--timeout", type=float, default=240.0, help="mission timeout, sim seconds")
     ap.add_argument("--keep", action="store_true", help="keep generated textures/models")
+    ap.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
+                    help="record an MCAP flight bag (state topics; 'images' adds camera frames)")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
     if a.spec:
@@ -352,7 +379,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             spec = ScenarioSpec.from_dict(json.load(f))
     else:
         spec = generate_scenario(a.map, a.scenario)
-    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep)
+    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record)
     s = res.get("score", {})
     print(f"[dtp] {res['name']}: {s.get('outcome', 'ERROR')} ({s.get('detail', res.get('error'))}) "
           f"err={s.get('landing_error_m')} sim={res.get('sim_duration_s')}s rtf={res.get('rtf')}")
