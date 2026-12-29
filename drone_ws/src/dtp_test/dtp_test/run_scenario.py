@@ -1,0 +1,340 @@
+"""Run one scored landing scenario end to end in SITL and write its result JSON.
+
+  ros2 run dtp_test run_scenario --map 0 --scenario 1 --version v1 --out results/
+  ros2 run dtp_test run_scenario --spec my_spec.json --version v3 --out results/
+
+Steps:
+  1. Generate the scenario world (obstacles, target and decoy pads, weather) and
+     the dtp_x500 vehicle into a run directory.
+  2. Start Gazebo (server only, headless rendering) with PX4's server config,
+     the XRCE-DDS agent, PX4 SITL attached to the world's vehicle, the ROS-Gazebo
+     bridge, the marker detector and the landing node for the chosen version.
+  3. While it flies: record the ground-truth vehicle pose from Gazebo and apply
+     wind (steady plus gusts) as a force on the vehicle.
+  4. Stop when the landing node reports, on collision, or on timeout (sim time),
+     then score the run (``dtp_test.scoring``) and write ``<name>_<version>_r<run>.json``.
+
+Needs PX4 built (scripts/setup_px4.sh) and the workspace built and sourced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import List, Optional
+
+from dtp_test.scoring import VEHICLE_RADIUS_M, score_run
+from dtp_test.worldgen import (VEHICLE_INSTANCE, ScenarioSpec, generate_scenario,
+                               min_obstacle_distance, write_world)
+
+PX4_PARAMS = {
+    "NAV_DLL_ACT": 0,  # no GCS in automated runs
+    "COM_RCL_EXCEPT": 4,  # no RC: don't failsafe in offboard
+    "NAV_RCL_ACT": 0,
+    "COM_OF_LOSS_T": 2.0,
+    "MPC_XY_VEL_MAX": 5.0,
+}
+
+
+class GroundTruth:
+    """Subscribes to Gazebo pose info and keeps the vehicle trajectory (sim time)."""
+
+    def __init__(self, world: str, model: str) -> None:
+        from gz.msgs10.pose_v_pb2 import Pose_V
+        from gz.transport13 import Node
+
+        self.model = model
+        self.lock = threading.Lock()
+        self.traj: List[tuple] = []
+        self.sim_time = 0.0
+        self.node = Node()
+        self.node.subscribe(Pose_V, f"/world/{world}/dynamic_pose/info", self._on_poses)
+
+    def _on_poses(self, msg) -> None:
+        t = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+        for p in msg.pose:
+            if p.name == self.model:
+                with self.lock:
+                    self.sim_time = t
+                    if not self.traj or t - self.traj[-1][0] >= 0.05:
+                        self.traj.append((t, p.position.x, p.position.y, p.position.z))
+                return
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.traj), self.sim_time
+
+
+class Wind:
+    """Wind as a persistent force on the vehicle body: F = k * v_rel^2 along the wind.
+
+    k = 0.5 * rho * Cd * A with A about 0.07 m^2 and Cd about 1.0 for an x500 with payload.
+    Gusts are a random walk around the mean, refreshed every half second.
+    """
+
+    K = 0.5 * 1.225 * 1.0 * 0.07
+
+    def __init__(self, world: str, model: str, mean: float, direction: float, gust: float, seed: int):
+        from gz.msgs10.entity_wrench_pb2 import EntityWrench
+        from gz.transport13 import Node
+
+        self.EntityWrench = EntityWrench
+        self.node = Node()
+        self.pub = self.node.advertise(f"/world/{world}/wrench/persistent", EntityWrench)
+        self.target = f"{model}::base_link"
+        self.mean, self.dir, self.gust = mean, direction, gust
+        self.rng = random.Random(seed)
+        self.speed = mean
+
+    def update(self) -> None:
+        if self.mean <= 0.05:
+            return
+        self.speed += 0.3 * (self.mean - self.speed) + self.rng.gauss(0.0, self.gust * 0.5)
+        self.speed = max(0.0, self.speed)
+        f = self.K * self.speed ** 2
+        msg = self.EntityWrench()
+        msg.entity.name = self.target
+        msg.entity.type = 3  # LINK
+        msg.wrench.force.x = f * math.cos(self.dir)
+        msg.wrench.force.y = f * math.sin(self.dir)
+        self.pub.publish(msg)
+
+
+def _spawn(cmd, log, env=None, cwd=None):
+    return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=cwd,
+                            start_new_session=True)
+
+
+def _stop(procs) -> None:
+    for p in procs:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+    deadline = time.time() + 8
+    for p in procs:
+        try:
+            p.wait(timeout=max(0.1, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: str,
+        timeout_s: float, keep: bool) -> dict:
+    name = f"{spec.name}_{version}_r{run_idx}"
+    run_dir = os.path.abspath(os.path.join(out_dir, "runs", name))
+    shutil.rmtree(run_dir, ignore_errors=True)
+    os.makedirs(run_dir)
+    world_sdf = write_world(spec, run_dir)
+    world = spec.world_name
+    logs = {k: open(os.path.join(run_dir, f"{k}.log"), "w") for k in
+            ("gz", "px4", "agent", "bridge", "detector", "landing")}
+
+    build = os.path.join(px4_dir, "build", "px4_sitl_default")
+    env = dict(os.environ)
+    env.update({
+        "GZ_IP": "127.0.0.1",
+        "GZ_SIM_RESOURCE_PATH": ":".join(filter(None, [
+            os.environ.get("GZ_SIM_RESOURCE_PATH", ""), os.path.join(px4_dir, "Tools/simulation/gz/models"),
+            os.path.join(px4_dir, "Tools/simulation/gz/worlds"), os.path.join(run_dir, "models"), run_dir])),
+        "GZ_SIM_SYSTEM_PLUGIN_PATH": ":".join(filter(None, [
+            os.environ.get("GZ_SIM_SYSTEM_PLUGIN_PATH", ""),
+            os.path.join(build, "src/modules/simulation/gz_plugins")])),
+        "GZ_SIM_SERVER_CONFIG_PATH": os.path.join(px4_dir, "src/modules/simulation/gz_bridge/server.config"),
+        "PYTHONNOUSERSITE": "1",
+        "ROS_DOMAIN_ID": os.environ.get("ROS_DOMAIN_ID", "0"),
+    })
+    procs = []
+    started = time.time()
+    result: dict = {"name": name, "scenario": spec.name, "version": version, "run": run_idx,
+                    "adverse": spec.weather.adverse}
+    try:
+        procs.append(_spawn(["gz", "sim", "-r", "-s", "--headless-rendering", "-v", "2", world_sdf],
+                            logs["gz"], env))
+        procs.append(_spawn(["MicroXRCEAgent", "udp4", "-p", "8888"], logs["agent"], env))
+        # Wait for the world, then start PX4 attached to the world's vehicle.
+        for _ in range(120):
+            out = subprocess.run(["gz", "service", "-i", "--service", f"/world/{world}/scene/info"],
+                                 capture_output=True, text=True, env=env).stdout
+            if "Service providers" in out:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("Gazebo world did not come up")
+        rootfs = os.path.join(build, "rootfs")
+        for f in glob.glob(os.path.join(rootfs, "parameters*.bson")) + glob.glob(os.path.join(rootfs, "dataman")):
+            os.remove(f)
+        px4_env = dict(env, PX4_SYS_AUTOSTART="4001", PX4_SIM_MODEL="gz_x500",
+                       PX4_GZ_MODEL_NAME=VEHICLE_INSTANCE, PX4_GZ_WORLD=world, HEADLESS="1")
+        procs.append(_spawn([os.path.join(build, "bin", "px4"), "-d"], logs["px4"], px4_env, rootfs))
+
+        gt = GroundTruth(world, VEHICLE_INSTANCE)
+        w = spec.weather
+        wind = Wind(world, VEHICLE_INSTANCE, w.wind_mps, w.wind_dir_rad, w.gust_mps,
+                    seed=hash((spec.name, run_idx)) & 0xFFFF)
+
+        # Set PX4 parameters; re-check until they stick (the airframe script's
+        # set-default calls can run after our first attempt).
+        param_bin = os.path.join(build, "bin", "px4-param")
+        stable = 0
+        for _ in range(120):
+            mismatched = 0
+            for k, v in PX4_PARAMS.items():
+                cur = subprocess.run([param_bin, "show", "-q", k], cwd=rootfs, env=env,
+                                     capture_output=True, text=True).stdout.strip()
+                try:
+                    same = cur != "" and abs(float(cur) - float(v)) < 1e-6
+                except ValueError:
+                    same = False
+                if not same:
+                    mismatched += 1
+                    subprocess.run([param_bin, "set", k, str(v)], cwd=rootfs, env=env, capture_output=True)
+            stable = stable + 1 if mismatched == 0 else 0
+            if stable >= 3:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("could not set PX4 parameters")
+
+        bridge = ["ros2", "run", "ros_gz_bridge", "parameter_bridge",
+                  "/dtp/cam_down/image@sensor_msgs/msg/Image[gz.msgs.Image",
+                  "/dtp/cam_down/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+                  "/dtp/cam_fwd/depth@sensor_msgs/msg/Image[gz.msgs.Image",
+                  "/dtp/cam_fwd/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+                  "/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock",
+                  "--ros-args", "-r", "/dtp/cam_down/image:=/dtp/cam_down/image_raw"]
+        procs.append(_spawn(bridge, logs["bridge"], env))
+        t = spec.target
+        procs.append(_spawn([
+            "ros2", "run", "dtp_perception", "marker_detector", "--ros-args",
+            "-p", "use_sim_time:=true", "-p", f"marker_length_m:={t.length_m}",
+            "-p", f"target_id:={t.marker_id}", "-p", f"dictionary:={spec.dictionary}",
+            "-r", "image:=/dtp/cam_down/image_raw", "-r", "camera_info:=/dtp/cam_down/camera_info",
+            "-r", "marker_pose:=/dtp/marker/pose", "-r", "marker_detections:=/dtp/marker/detections"],
+            logs["detector"], env))
+        gx, gy = spec.gps_estimate
+        landing = _spawn([
+            "ros2", "run", "dtp_landing", "landing", "--ros-args",
+            "-p", "use_sim_time:=true", "-p", f"version:={version}",
+            "-p", f"target_enu:=[{gx:.3f}, {gy:.3f}, 0.0]",
+            "-p", f"cruise_alt_m:={spec.cruise_alt_m}",
+            "-p", f"mission_timeout_s:={timeout_s}"], logs["landing"], env)
+        procs.append(landing)
+
+        # Fly.
+        sim_start = None
+        collided_at = None
+        last_wind = 0.0
+        stop_reason = "timeout"
+        wall_limit = timeout_s * 8 + 300  # guard against a stalled simulator
+        while time.time() - started < wall_limit:
+            time.sleep(0.25)
+            traj, now = gt.snapshot()
+            if now <= 0:
+                continue
+            if sim_start is None:
+                sim_start = now
+            if now - last_wind >= 0.5:
+                wind.update()
+                last_wind = now
+            if traj and collided_at is None and traj[-1][3] > 0.3:
+                d, _ = min_obstacle_distance(spec, traj[-1][1:])
+                if d < VEHICLE_RADIUS_M:
+                    collided_at = now
+            if collided_at is not None and now - collided_at > 3.0:
+                stop_reason = "collision"
+                break
+            if landing.poll() is not None:
+                stop_reason = "landing node exited"
+                # let the vehicle settle on the ground
+                settle = now
+                while gt.snapshot()[1] - settle < 2.0 and time.time() - started < wall_limit:
+                    time.sleep(0.2)
+                break
+            if now - sim_start > timeout_s + 60:
+                break
+
+        traj, now = gt.snapshot()
+        mission = None
+        logs["landing"].flush()
+        with open(os.path.join(run_dir, "landing.log")) as f:
+            for line in f:
+                if "RESULT " in line:
+                    try:
+                        mission = json.loads(line.split("RESULT ", 1)[1].strip())
+                    except json.JSONDecodeError:
+                        pass
+        landed = bool(traj) and traj[-1][3] < 0.4 and (
+            len(traj) < 20 or math.dist(traj[-1][1:], traj[-20][1:]) < 0.2)
+        score = score_run(spec, traj, landed, None if mission is None else mission.get("mission_ok"))
+        result.update({
+            "stop_reason": stop_reason,
+            "sim_duration_s": round(now - (sim_start or now), 1),
+            "wall_duration_s": round(time.time() - started, 1),
+            "rtf": round((now - (sim_start or now)) / max(1e-6, time.time() - started), 3),
+            "score": score.to_dict(),
+            "mission": mission,
+            "spec": spec.to_dict(),
+        })
+        with open(os.path.join(run_dir, "trajectory.csv"), "w") as f:
+            f.write("t,x,y,z\n")
+            for row in traj[::4]:
+                f.write(",".join(f"{v:.3f}" for v in row) + "\n")
+    except Exception as exc:  # report infrastructure failures as such, not as landing failures
+        result.update({"error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        _stop(procs[::-1])
+        subprocess.run(["pkill", "-9", "-f", "bin/px4"], capture_output=True)
+        for f in logs.values():
+            f.close()
+
+    path = os.path.join(out_dir, f"{name}.json")
+    with open(path, "w") as f:
+        json.dump(result, f, indent=1)
+    if not keep and "error" not in result:
+        for f in glob.glob(os.path.join(run_dir, "textures")) + glob.glob(os.path.join(run_dir, "models")):
+            shutil.rmtree(f, ignore_errors=True)
+    return result
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--map", type=int, default=0)
+    ap.add_argument("--scenario", type=int, default=0)
+    ap.add_argument("--spec", help="scenario spec JSON instead of --map/--scenario")
+    ap.add_argument("--version", default="v1", choices=["v1", "v2", "v3"])
+    ap.add_argument("--run", type=int, default=0, help="repeat index (for the 3 runs per scenario)")
+    ap.add_argument("--out", default="results/landing")
+    ap.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
+    ap.add_argument("--timeout", type=float, default=240.0, help="mission timeout, sim seconds")
+    ap.add_argument("--keep", action="store_true", help="keep generated textures/models")
+    a = ap.parse_args(argv)
+    os.makedirs(a.out, exist_ok=True)
+    if a.spec:
+        with open(a.spec) as f:
+            spec = ScenarioSpec.from_dict(json.load(f))
+    else:
+        spec = generate_scenario(a.map, a.scenario)
+    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep)
+    s = res.get("score", {})
+    print(f"[dtp] {res['name']}: {s.get('outcome', 'ERROR')} ({s.get('detail', res.get('error'))}) "
+          f"err={s.get('landing_error_m')} sim={res.get('sim_duration_s')}s rtf={res.get('rtf')}")
+    return 0 if "error" not in res else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

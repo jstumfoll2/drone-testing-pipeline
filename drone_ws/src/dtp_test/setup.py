@@ -23,6 +23,8 @@ setup(
     entry_points={
         "console_scripts": [
             "smoke_flight = dtp_test.smoke_flight:main",
+            "run_scenario = dtp_test.run_scenario:main",
+            "campaign = dtp_test.campaign:main",
         ],
     },
 )

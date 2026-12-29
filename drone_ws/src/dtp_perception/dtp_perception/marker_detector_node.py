@@ -6,6 +6,8 @@ Subscribes:
 Publishes:
   marker_pose  (geometry_msgs/PoseStamped)  marker pose in the camera optical frame,
                                             remapped to /dtp/marker/pose
+  marker_detections (geometry_msgs/PoseArray)  every accepted marker this frame
+                                            (closest first), remapped to /dtp/marker/detections
   debug_image  (sensor_msgs/Image)          optional annotated image
 
 Successor of the paper's Appendix D ``marker_detector.py`` (ROS 1), ported to
@@ -20,7 +22,7 @@ import cv2
 import numpy as np
 import rclpy
 from cv_bridge import CvBridge
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Pose, PoseArray, PoseStamped
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -54,6 +56,10 @@ class MarkerDetectorNode(Node):
             QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                        history=HistoryPolicy.KEEP_LAST, depth=10),
         )
+        self._dets_pub = self.create_publisher(
+            PoseArray, "marker_detections",
+            QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
+                       history=HistoryPolicy.KEEP_LAST, depth=10))
         self._debug_pub = self.create_publisher(Image, "debug_image", qos_profile_sensor_data)
         self.create_subscription(CameraInfo, "camera_info", self._on_camera_info,
                                  qos_profile_sensor_data)
@@ -96,6 +102,16 @@ class MarkerDetectorNode(Node):
             pose.pose.orientation.x, pose.pose.orientation.y = float(qx), float(qy)
             pose.pose.orientation.z, pose.pose.orientation.w = float(qz), float(qw)
             self._pose_pub.publish(pose)
+            arr = PoseArray()
+            arr.header = pose.header
+            for o in observations:
+                p = Pose()
+                p.position.x, p.position.y, p.position.z = (float(v) for v in o.tvec)
+                qx, qy, qz, qw = o.quaternion_xyzw()
+                p.orientation.x, p.orientation.y = float(qx), float(qy)
+                p.orientation.z, p.orientation.w = float(qz), float(qw)
+                arr.poses.append(p)
+            self._dets_pub.publish(arr)
 
         if self._debug and self._debug_pub.get_subscription_count() > 0:
             annotated = frame.copy()
