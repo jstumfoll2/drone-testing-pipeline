@@ -104,7 +104,10 @@ class ArucoPoseEstimator:
         marker_length_m: float,
         dictionary: str = "DICT_4X4_50",
         target_id: Optional[int] = None,
+        enhance: bool = False,
     ) -> None:
+        """``enhance`` turns on the V2/V3 front end: contrast equalisation, denoising
+        and a second, upscaled pass for small or noisy markers."""
         if marker_length_m <= 0.0:
             raise ValueError("marker_length_m must be positive")
         self.camera_matrix = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
@@ -114,6 +117,8 @@ class ArucoPoseEstimator:
         self._object_points = marker_object_points(self.marker_length_m)
         self._dictionary = dictionary_from_name(dictionary)
         self._detect = self._make_detector(self._dictionary)
+        self.enhance = enhance
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if enhance else None
 
     @staticmethod
     def _make_detector(dictionary):
@@ -144,7 +149,14 @@ class ArucoPoseEstimator:
     def detect(self, image: np.ndarray) -> List[MarkerObservation]:
         """Return pose estimates for every (or only the target) marker in ``image``."""
         gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if self.enhance:
+            gray = self._clahe.apply(cv2.medianBlur(gray, 3))
         corners, ids, _rejected = self._detect(gray)
+        if self.enhance and (ids is None or len(ids) == 0):
+            # Second pass at 2x for markers too small or noisy at native resolution.
+            up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            corners, ids, _rejected = self._detect(up)
+            corners = [c / 2.0 for c in corners]
         if ids is None or len(ids) == 0:
             return []
 
@@ -175,13 +187,16 @@ class ArucoPoseEstimator:
                     reprojection_error_px=err,
                 )
             )
-        # One observation per id: OpenCV can return near-duplicate contours of
-        # the same marker; keep the one that fits the square model best.
-        best = {}
-        for o in observations:
-            if o.marker_id not in best or o.reprojection_error_px < best[o.marker_id].reprojection_error_px:
-                best[o.marker_id] = o
-        return sorted(best.values(), key=lambda o: o.distance_m)
+        # One observation per physical marker: OpenCV can return near-duplicate
+        # contours of the same marker; keep the one that fits the square model
+        # best. Distinct markers with the same id (look-alike pads) are kept.
+        best: List[MarkerObservation] = []
+        for o in sorted(observations, key=lambda o: o.reprojection_error_px):
+            c = o.corners_px.mean(axis=0)
+            side = float(np.linalg.norm(o.corners_px[0] - o.corners_px[1]))
+            if all(np.linalg.norm(c - b.corners_px.mean(axis=0)) > max(8.0, 0.5 * side) for b in best):
+                best.append(o)
+        return sorted(best, key=lambda o: o.distance_m)
 
 
 def camera_matrix_from_fov(width: int, height: int, horizontal_fov_rad: float) -> np.ndarray:

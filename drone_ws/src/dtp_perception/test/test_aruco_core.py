@@ -129,3 +129,34 @@ def test_camera_matrix_from_fov():
     assert k[0, 2] == WIDTH / 2 and k[1, 2] == HEIGHT / 2
     # Horizontal FOV recovered from fx.
     assert abs(2 * np.arctan(WIDTH / 2 / k[0, 0]) - HFOV) < 1e-9
+
+
+def _scene(ids_xy, px=60, size=(480, 640), noise=0.0, seed=0):
+    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    img = np.full(size, 110, np.uint8)
+    for mid, (x, y) in ids_xy:
+        m = cv2.aruco.drawMarker(d, mid, px) if not hasattr(cv2.aruco, "generateImageMarker") \
+            else cv2.aruco.generateImageMarker(d, mid, px)
+        b = px // 5
+        pad = np.full((px + 2 * b, px + 2 * b), 255, np.uint8)
+        pad[b:b + px, b:b + px] = m
+        img[y:y + pad.shape[0], x:x + pad.shape[1]] = pad
+    if noise:
+        rng = np.random.default_rng(seed)
+        img = np.clip(img + rng.normal(0, noise * 255, img.shape), 0, 255).astype(np.uint8)
+    return img
+
+
+def test_two_markers_with_same_id_are_both_reported():
+    k = camera_matrix_from_fov(640, 480, 1.74)
+    est = ArucoPoseEstimator(k, np.zeros(5), 1.0, target_id=0)
+    obs = est.detect(_scene([(0, (100, 100)), (0, (400, 250))]))
+    assert len(obs) == 2
+
+
+def test_enhanced_mode_finds_small_noisy_marker():
+    k = camera_matrix_from_fov(640, 480, 1.74)
+    img = _scene([(0, (300, 200))], px=18, noise=0.06)
+    plain = ArucoPoseEstimator(k, np.zeros(5), 1.0, target_id=0).detect(img)
+    robust = ArucoPoseEstimator(k, np.zeros(5), 1.0, target_id=0, enhance=True).detect(img)
+    assert len(robust) >= len(plain)

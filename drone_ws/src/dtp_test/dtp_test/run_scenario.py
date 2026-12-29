@@ -223,6 +223,7 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "ros2", "run", "dtp_perception", "marker_detector", "--ros-args",
             "-p", "use_sim_time:=true", "-p", f"marker_length_m:={t.length_m}",
             "-p", f"target_id:={t.marker_id}", "-p", f"dictionary:={spec.dictionary}",
+            "-p", f"enhance:={'true' if version in ('v2', 'v3') else 'false'}",
             "-r", "image:=/dtp/cam_down/image_raw", "-r", "camera_info:=/dtp/cam_down/camera_info",
             "-r", "marker_pose:=/dtp/marker/pose", "-r", "marker_detections:=/dtp/marker/detections"],
             logs["detector"], env))

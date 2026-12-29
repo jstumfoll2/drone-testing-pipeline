@@ -29,6 +29,9 @@ jobs:
       - name: dtp_test
         working-directory: drone_ws/src/dtp_test
         run: python -m pytest -q test
+      - name: dtp_landing
+        working-directory: drone_ws/src/dtp_landing
+        run: python -m pytest -q test
 
   colcon:
     name: colcon build and test (ROS 2 Jazzy)
@@ -60,7 +63,7 @@ jobs:
         run: |
           source /opt/ros/jazzy/setup.bash
           cd drone_ws
-          colcon test --packages-select dtp_perception dtp_test dtp_bringup \
+          colcon test --packages-select dtp_perception dtp_test dtp_landing dtp_bringup \
             --event-handlers console_direct+
           colcon test-result --verbose
 

@@ -37,6 +37,7 @@ class MarkerDetectorNode(Node):
         self.declare_parameter("marker_length_m", 0.5)  # PX4 aruco world tag
         self.declare_parameter("target_id", -1)  # -1 = any marker
         self.declare_parameter("publish_debug_image", False)
+        self.declare_parameter("enhance", False)  # V2/V3 robust front end
         self.declare_parameter("optical_frame_id", "")  # override header frame if set
 
         target_id = self.get_parameter("target_id").value
@@ -44,6 +45,7 @@ class MarkerDetectorNode(Node):
             marker_length_m=float(self.get_parameter("marker_length_m").value),
             dictionary=str(self.get_parameter("dictionary").value),
             target_id=None if target_id < 0 else int(target_id),
+            enhance=bool(self.get_parameter("enhance").value),
         )
         self._estimator: ArucoPoseEstimator | None = None
         self._bridge = CvBridge()

@@ -1,0 +1,50 @@
+name: Set up ROS 2 Jazzy, Gazebo Harmonic and PX4 SITL
+description: >
+  Installs ROS 2 Jazzy with the Gazebo vendor packages (same steps as the
+  sim-smoke job in ci.yml) and restores or builds PX4 SITL.
+inputs:
+  github-token:
+    description: Token for the ros-apt-source release lookup
+    required: true
+  px4-build:
+    description: Build PX4 SITL (false to only install its dependencies)
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Install ROS 2 Jazzy and Gazebo Harmonic
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+        echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries
+        sudo apt-get update
+        sudo apt-get install -y curl software-properties-common
+        sudo add-apt-repository -y universe
+        ROS_APT_SOURCE_VERSION=$(curl -fsSL --retry 5 --retry-all-errors \
+          -H "Authorization: Bearer ${GH_TOKEN}" \
+          https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest \
+          | grep -F '"tag_name"' | awk -F\" '{print $4}')
+        if [ -z "${ROS_APT_SOURCE_VERSION}" ]; then
+          echo "::error::Could not look up the latest ros-apt-source release"; exit 1
+        fi
+        curl -fsSL --retry 5 --retry-all-errors -o /tmp/ros2-apt-source.deb \
+          "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo $VERSION_CODENAME)_all.deb"
+        sudo dpkg -i /tmp/ros2-apt-source.deb
+        sudo apt-get update
+        sudo apt-get install -y ros-jazzy-ros-base ros-jazzy-ros-gz ros-jazzy-cv-bridge \
+          python3-colcon-common-extensions python3-vcstool python3-rosdep python3-opencv python3-yaml
+        sudo rosdep init || true
+    - name: Cache PX4
+      uses: actions/cache@v4
+      with:
+        path: ~/PX4-Autopilot
+        key: px4-v1.17.0-${{ runner.os }}
+    - name: Set up PX4 SITL
+      shell: bash
+      env:
+        PX4_NO_BUILD: ${{ inputs.px4-build == 'true' && '0' || '1' }}
+      run: |
+        source /opt/ros/jazzy/setup.bash
+        bash scripts/setup_px4.sh ~/PX4-Autopilot

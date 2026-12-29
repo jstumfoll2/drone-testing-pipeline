@@ -1,0 +1,141 @@
+name: landing-campaign
+
+# SIL landing campaign for MLS-V1/V2/V3, mirroring arXiv 2505.12176 Table I:
+# maps x scenarios (half adverse), each flown by every version `runs` times,
+# split across up to 20 parallel jobs. Results are aggregated in the last job,
+# printed to its log and step summary, and uploaded as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      maps:
+        description: Number of maps (obstacle layouts)
+        default: "10"
+      scenarios_per_map:
+        description: Scenarios per map (half adverse)
+        default: "10"
+      runs:
+        description: Runs per scenario and version (the paper used 3)
+        default: "1"
+      versions:
+        description: Comma-separated landing system versions
+        default: "v1,v2,v3"
+      timeout_s:
+        description: Mission timeout per run, sim seconds
+        default: "240"
+
+concurrency:
+  group: landing-campaign
+  cancel-in-progress: false
+
+env:
+  PX4_DIR: /home/runner/PX4-Autopilot
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  # PX4's ubuntu.sh pip-installs NumPy 2 into ~/.local; keep it away from
+  # Ubuntu's OpenCV (built against NumPy 1).
+  PYTHONNOUSERSITE: "1"
+
+jobs:
+  build:
+    name: Build PX4 and the workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ros-gz
+        with:
+          github-token: ${{ github.token }}
+      - name: Make sure PX4 was built with Gazebo support
+        run: bash scripts/ensure_px4_gz_build.sh
+      - name: Build workspace
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          mkdir -p drone_ws/src/third_party
+          vcs import --skip-existing drone_ws/src < dtp.repos
+          cd drone_ws
+          colcon build --packages-up-to dtp_bringup microxrcedds_agent \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+          tar czf /tmp/ws-install.tgz install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ws-install
+          path: /tmp/ws-install.tgz
+          retention-days: 3
+
+  shard:
+    name: Shard ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ros-gz
+        with:
+          github-token: ${{ github.token }}
+          px4-build: "false"
+      - name: Rebuild PX4 SITL if the cache missed
+        run: bash scripts/ensure_px4_gz_build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: ws-install
+          path: /tmp
+      - name: Fly
+        run: |
+          tar xzf /tmp/ws-install.tgz -C drone_ws
+          source /opt/ros/jazzy/setup.bash
+          source drone_ws/install/setup.bash
+          ros2 run dtp_test campaign run --shard ${{ matrix.shard }} --of 20 \
+            --maps ${{ inputs.maps }} --spm ${{ inputs.scenarios_per_map }} \
+            --runs ${{ inputs.runs }} --versions ${{ inputs.versions }} \
+            --timeout ${{ inputs.timeout_s }} --out results/landing
+      - name: Logs of failed infrastructure runs
+        if: always()
+        run: |
+          for f in results/landing/*.json; do
+            grep -q '"error"' "$f" || continue
+            n=$(basename "$f" .json); echo "=== $n ==="; grep '"error"' "$f"
+            tail -n 20 "results/landing/runs/$n/px4.log" "results/landing/runs/$n/landing.log" 2>/dev/null || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: landing-results-${{ matrix.shard }}
+          path: |
+            results/landing/*.json
+            results/landing/runs/*/trajectory.csv
+            results/landing/runs/*/landing.log
+          retention-days: 30
+
+  aggregate:
+    name: Aggregate
+    needs: shard
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: landing-results-*
+          path: results/landing
+          merge-multiple: true
+      - name: Aggregate
+        working-directory: drone_ws/src/dtp_test
+        run: |
+          python -c "import sys; sys.argv=['campaign','aggregate','../../../results/landing']; \
+            from dtp_test.campaign import main; sys.exit(main())" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "=== summary.json ==="; cat ../../../results/landing/summary.json
+          echo "=== per-run results (CSV) ==="
+          python -m dtp_test.campaign_csv ../../../results/landing
+      - uses: actions/upload-artifact@v4
+        with:
+          name: landing-summary
+          path: results/landing/summary.*
+          retention-days: 90
