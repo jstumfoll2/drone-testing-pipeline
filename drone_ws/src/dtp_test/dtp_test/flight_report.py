@@ -128,7 +128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     d = s["detections"]
     print(f"detections: {d['messages']} frames with markers ({d['rate_hz']} Hz), {d['markers']} markers")
     if s["setpoint_tracking_m"]:
-        print(f"setpoint tracking error: median {s['setpoint_tracking_m']['median']} m, "
+        print(f"distance to position setpoint (includes the planned lead): median {s['setpoint_tracking_m']['median']} m, "
               f"p95 {s['setpoint_tracking_m']['p95']} m")
     if s["px4"]["failsafe_changes"]:
         print(f"PX4 failsafe changes: {s['px4']['failsafe_changes']}")
