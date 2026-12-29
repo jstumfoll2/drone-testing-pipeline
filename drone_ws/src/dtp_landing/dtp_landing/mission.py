@@ -62,7 +62,9 @@ class MissionConfig:
     final_descent_alt_m: float = 1.5
     marker_lost_timeout_s: float = 8.0
     mission_timeout_s: float = 300.0
-    replan_period_s: float = 2.0
+    replan_period_s: float = 1.0
+    stuck_timeout_s: float = 15.0
+    max_climb_m: float = 9.0
     estimate_gain: float = 0.35  # low-pass gain for marker position updates
 
 
@@ -112,6 +114,8 @@ class Mission:
     state: State = State.TAKEOFF
     log: List[Tuple[float, str]] = field(default_factory=list)
 
+    blocked: Optional[Callable[[np.ndarray, List[np.ndarray]], bool]] = None
+
     def __post_init__(self) -> None:
         self._t0: Optional[float] = None
         self._state_t: float = 0.0
@@ -123,6 +127,10 @@ class Mission:
         self._last_seen_t = -1e9
         self._validation_attempts = 0
         self._step_d: Optional[float] = None
+        self._climb = 0.0  # extra transit altitude added by the stuck recovery
+        self._best_dist = float("inf")
+        self._best_t = 0.0
+        self._climb_xy: Optional[np.ndarray] = None
         self.failure_reason = ""
 
     # ------------------------------------------------------------------ inputs
@@ -156,7 +164,9 @@ class Mission:
 
     def _follow(self, t: float, pos: np.ndarray, goal: np.ndarray) -> Command:
         """Follow the planner's path to ``goal``, replanning periodically."""
-        if (self._goal is None or np.linalg.norm(goal - self._goal) > 0.5
+        stale = (self.blocked is not None and self._path and t - self._last_plan_t > 0.2
+                 and self.blocked(pos, self._path))
+        if (stale or self._goal is None or np.linalg.norm(goal - self._goal) > 0.5
                 or t - self._last_plan_t > self.cfg.replan_period_s or not self._path):
             path = self.planner(pos.copy(), goal.copy())
             self._path = [np.asarray(p, dtype=float) for p in path] or [goal]
@@ -168,7 +178,7 @@ class Mission:
         # Carrot: never command more than a few metres ahead so speed stays bounded.
         delta = wp - pos
         dist = float(np.linalg.norm(delta))
-        lead = 2.0 * self.cfg.cruise_speed_mps
+        lead = 1.0 * self.cfg.cruise_speed_mps  # PX4's position loop then flies at about cruise speed
         target = wp if dist <= lead else pos + delta / dist * lead
         yaw = math.atan2(delta[1], delta[0]) if np.linalg.norm(delta[:2]) > 1.0 else float("nan")
         return Command("setpoint", target, yaw)
@@ -220,13 +230,29 @@ class Mission:
             goal = np.array([pos[0] if self._goal is None else self._goal[0],
                              pos[1] if self._goal is None else self._goal[1], self._alt_d(c.cruise_alt_m)])
             self._goal = goal
-            if abs(pos[2] - goal[2]) < 0.6:
+            # Face the landing site while climbing, so a forward sensor sees the route first.
+            yaw = math.atan2(te - pos[1], tn - pos[0])
+            if abs(pos[2] - goal[2]) < 0.3:
                 self._enter(t, State.TRANSIT)
-                return Command("setpoint", goal)
-            return Command("setpoint", goal)
+            return Command("setpoint", goal, yaw)
 
         if self.state == State.TRANSIT:
-            goal = np.array([tn, te, self._alt_d(c.cruise_alt_m)])
+            goal = np.array([tn, te, self._alt_d(c.cruise_alt_m + self._climb)])
+            # Stuck recovery: no 1 m of progress in stuck_timeout_s -> climb and replan.
+            d_goal = float(np.linalg.norm(pos[:2] - goal[:2]))
+            if d_goal < self._best_dist - 1.0:
+                self._best_dist, self._best_t = d_goal, t
+            elif t - self._best_t > c.stuck_timeout_s and self._climb < c.max_climb_m:
+                self._climb = min(c.max_climb_m, self._climb + 3.0)
+                self._best_t = t
+                self._path = []
+                self._climb_xy = pos[:2].copy()
+                self.log.append((t, f"stuck: climbing to {c.cruise_alt_m + self._climb:.0f} m"))
+            if self._climb_xy is not None:
+                # Climb straight up first (the planner may have no way forward at this height).
+                if abs(pos[2] - goal[2]) > 0.4:
+                    return Command("setpoint", np.array([self._climb_xy[0], self._climb_xy[1], goal[2]]))
+                self._climb_xy = None
             if self._arrived(pos, goal, 1.5):
                 self._enter(t, State.SEARCH)
                 self._spiral = spiral_waypoints((tn, te), c.spiral_step_m, c.spiral_max_radius_m,

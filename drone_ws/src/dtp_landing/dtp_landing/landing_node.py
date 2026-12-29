@@ -33,7 +33,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
 from dtp_landing.geometry import (DOWN_CAM_OPTICAL_TO_FRD, FWD_CAM_OPTICAL_TO_FRD,
-                                  camera_points_to_ned, enu_to_ned)
+                                  camera_points_to_ned, enu_to_ned, yaw_from_quat_wxyz)
 from dtp_landing.mission import Mission, MissionConfig, State, straight_line_planner
 from dtp_landing.planners import make_planner
 
@@ -64,6 +64,9 @@ class LandingNode(Node):
         p("fwd_cam_offset_frd", [0.12, -0.03, -0.242])
         p("depth_stride", 2)
         p("depth_period_s", 0.4)
+        p("max_map_yaw_rate", 0.35)  # rad/s; depth frames above this are not mapped
+        p("map_dump_path", "")
+        p("debug_frames", False)  # also dump per-frame depth hits (large)  # write occupied voxel centres (NED) here at exit
         g = lambda n: self.get_parameter(n).value  # noqa: E731
 
         self.version = str(g("version")).lower()
@@ -76,18 +79,25 @@ class LandingNode(Node):
                             mission_timeout_s=float(g("mission_timeout_s")))
         self.map_planner = make_planner(self.version)
         planner = self.map_planner.plan if self.map_planner is not None else straight_line_planner
-        self.mission = Mission(cfg, planner=planner)
+        self.mission = Mission(cfg, planner=planner,
+                               blocked=None if self.map_planner is None else self.map_planner.blocked)
         self.down_offset = np.array(g("down_cam_offset_frd"), dtype=float)
         self.fwd_offset = np.array(g("fwd_cam_offset_frd"), dtype=float)
         self.depth_stride = int(g("depth_stride"))
         self.depth_period = float(g("depth_period_s"))
         self.last_depth_t = -1e9
+        self.map_dump_path = str(g("map_dump_path"))
+        self.frame_log = []
+        self.debug_frames = bool(g("debug_frames"))
+        self.max_map_yaw_rate = float(g("max_map_yaw_rate"))
+        self.depth_skipped = 0
 
         self.status: VehicleStatus | None = None
         self.landed = True
         self.pos: np.ndarray | None = None
         # (t_s, q_wxyz, pos_ned) history to place each detection at its capture time.
         self.history: deque = deque(maxlen=400)
+        self.offsets: deque = deque(maxlen=300)
         self.att_q = np.array([1.0, 0.0, 0.0, 0.0])
         self.depth_k: np.ndarray | None = None
         self.offboard_ticks = 0
@@ -98,6 +108,12 @@ class LandingNode(Node):
         self.detections = 0
         self.max_alt = 0.0
         self.t_start: float | None = None
+        self.pose_lookups = 0
+        self.pose_fallbacks = 0
+        self.pose_gap_sum = 0.0
+        self.n_pos = self.n_att = 0
+        self.img_lag_sum = 0.0
+        self.n_img = 0
 
         qos = _px4_qos()
         self.create_subscription(VehicleStatus, _px4_topic("/fmu/out/vehicle_status", VehicleStatus),
@@ -149,15 +165,28 @@ class LandingNode(Node):
         self.cmd_pub.publish(msg)
 
     def _pose_at(self, t: float):
-        """Attitude and position closest to time ``t`` (falls back to latest)."""
+        """Attitude and position at time ``t``, interpolated (falls back to latest)."""
         if not self.history:
             return self.att_q, self.pos
         times = [h[0] for h in self.history]
         i = bisect.bisect_left(times, t)
-        cands = [j for j in (i - 1, i) if 0 <= j < len(times)]
-        j = min(cands, key=lambda k: abs(times[k] - t))
+        self.pose_lookups += 1
+        if 0 < i < len(times):
+            t0, t1 = times[i - 1], times[i]
+            self.pose_gap_sum += min(t - t0, t1 - t)
+            if t1 - t0 < 0.5:
+                a = (t - t0) / max(t1 - t0, 1e-9)
+                q0, q1 = self.history[i - 1][1], self.history[i][1]
+                if np.dot(q0, q1) < 0:
+                    q1 = -q1
+                q = (1 - a) * q0 + a * q1
+                p = (1 - a) * self.history[i - 1][2] + a * self.history[i][2]
+                return q / np.linalg.norm(q), p
+        j = min(max(i, 0), len(times) - 1)
         if abs(times[j] - t) > 0.5:
+            self.pose_fallbacks += 1
             j = len(times) - 1
+        self.pose_gap_sum += abs(times[j] - t)
         return self.history[j][1], self.history[j][2]
 
     # ------------------------------------------------------------- callbacks
@@ -168,14 +197,23 @@ class LandingNode(Node):
         self.landed = bool(msg.landed)
 
     def _on_att(self, msg: VehicleAttitude) -> None:
+        self.n_att += 1
         self.att_q = np.array(msg.q, dtype=float)
 
     def _on_pos(self, msg: VehicleLocalPosition) -> None:
         if not (msg.xy_valid and msg.z_valid):
             return
+        self.n_pos += 1
         self.pos = np.array([msg.x, msg.y, msg.z], dtype=float)
         self.max_alt = max(self.max_alt, -float(msg.z))
-        self.history.append((msg.timestamp * 1e-6, self.att_q.copy(), self.pos.copy()))
+        # PX4 timestamps are dense and exact but in PX4's own time base; image stamps are
+        # in the Gazebo/ROS clock. Map one onto the other with the smallest observed
+        # (arrival - stamp) over a sliding window: latency is never negative, and the
+        # ROS clock only advances in steps, so the minimum is the cleanest estimate.
+        ts = msg.timestamp * 1e-6
+        self.offsets.append(self._now() - ts)
+        offset = min(self.offsets)
+        self.history.append((ts + offset, self.att_q.copy(), self.pos.copy()))
 
     def _on_dets(self, msg: PoseArray) -> None:
         if self.pos is None or not msg.poses:
@@ -197,6 +235,8 @@ class LandingNode(Node):
         if self._now() - self.last_depth_t < self.depth_period:
             return
         self.last_depth_t = self._now()
+        self.n_img += 1
+        self.img_lag_sum += self._now() - (msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width)
         s = self.depth_stride
         sub = depth[::s, ::s]
@@ -211,8 +251,20 @@ class LandingNode(Node):
         pts = np.stack([x, y, z], axis=-1)
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         q, pos = self._pose_at(t)
+        # Skip frames taken while turning fast: small timing errors then smear the
+        # whole frame sideways, and the global map (V3) would keep the ghosts.
+        q_prev, _ = self._pose_at(t - 0.2)
+        dyaw = abs((yaw_from_quat_wxyz(q) - yaw_from_quat_wxyz(q_prev) + math.pi) % (2 * math.pi) - math.pi)
+        if dyaw / 0.2 > self.max_map_yaw_rate:
+            self.depth_skipped += 1
+            return
+        if self.map_dump_path:
+            self.frame_log.append([round(t, 3), round(self._now(), 3)] + [round(float(v), 4) for v in q]
+                                  + [round(float(v), 3) for v in pos])
         origin = camera_points_to_ned(np.zeros((1, 3)), FWD_CAM_OPTICAL_TO_FRD, self.fwd_offset, q, pos)[0]
         hits = camera_points_to_ned(pts[hit], FWD_CAM_OPTICAL_TO_FRD, self.fwd_offset, q, pos)
+        if self.debug_frames and len(self.frame_log):
+            self.frame_log[-1].append(np.round(hits[::3], 2).tolist())
         frees = camera_points_to_ned(pts[far], FWD_CAM_OPTICAL_TO_FRD, self.fwd_offset, q, pos)
         self.map_planner.integrate(origin, hits, frees, self._now())
 
@@ -292,6 +344,11 @@ class LandingNode(Node):
             "final_position_ned": [round(float(v), 3) for v in self.pos],
             "marker_estimate_ned": None if m is None else [round(float(v), 3) for v in m],
             "detections": self.detections,
+            "pose_sync": {"lookups": self.pose_lookups, "fallbacks": self.pose_fallbacks,
+                          "mean_gap_s": round(self.pose_gap_sum / max(1, self.pose_lookups), 4),
+                          "pos_msgs": self.n_pos, "att_msgs": self.n_att,
+                          "mean_depth_lag_s": round(self.img_lag_sum / max(1, self.n_img), 4),
+                          "depth_frames": self.n_img, "depth_skipped_turning": self.depth_skipped},
             "planner": None if self.map_planner is None else {
                 "name": self.map_planner.name, "plans": self.map_planner.plans,
                 "fallbacks": self.map_planner.fallbacks,
@@ -302,6 +359,15 @@ class LandingNode(Node):
         txt = json.dumps(result)
         self.get_logger().info(f"RESULT {txt}")
         self.result_pub.publish(String(data=txt))
+
+
+def dump_map(node: "LandingNode") -> None:
+    if not node.map_dump_path or node.map_planner is None:
+        return
+    m = node.map_planner.map
+    pts = [m.centre(k).tolist() for k in m.occupied_keys()]
+    with open(node.map_dump_path, "w") as f:
+        json.dump({"resolution": m.res, "occupied_ned": pts, "frames": node.frame_log}, f)
 
 
 def main(args=None) -> None:
@@ -316,6 +382,7 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        dump_map(node)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -241,7 +241,8 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "-p", "use_sim_time:=true", "-p", f"version:={version}",
             "-p", f"target_enu:=[{gx:.3f}, {gy:.3f}, 0.0]",
             "-p", f"cruise_alt_m:={spec.cruise_alt_m}",
-            "-p", f"mission_timeout_s:={timeout_s}"], logs["landing"], env)
+            "-p", f"mission_timeout_s:={timeout_s}",
+            "-p", f"map_dump_path:={os.path.join(run_dir, 'map.json')}"], logs["landing"], env)
         procs.append(landing)
 
         # Fly.

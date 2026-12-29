@@ -368,7 +368,11 @@ def write_world(spec: ScenarioSpec, out_dir: str, include_vehicle: bool = True) 
         f"<world name='{spec.world_name}'>",
         "<physics type='ode'><max_step_size>0.004</max_step_size><real_time_factor>1.0</real_time_factor>"
         "<real_time_update_rate>250</real_time_update_rate></physics>",
-        "<gravity>0 0 -9.8</gravity><magnetic_field>6e-06 2.3e-05 -4.2e-05</magnetic_field>",
+        # Earth field at the world origin (Zurich) per the WMM that PX4's EKF uses:
+        # declination ~3.2 deg E, inclination ~63 deg. PX4's stock worlds use a field with
+        # ~14.6 deg declination, which leaves the EKF heading ~11 deg off and smears
+        # every forward depth point sideways.
+        "<gravity>0 0 -9.8</gravity><magnetic_field>1.22e-06 2.177e-05 -4.28e-05</magnetic_field>",
         "<atmosphere type='adiabatic'/>",
         f"<scene><grid>false</grid><ambient>{w.ambient} {w.ambient} {w.ambient} 1</ambient>"
         "<background>0.7 0.75 0.8 1</background><shadows>true</shadows></scene>",

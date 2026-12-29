@@ -9,8 +9,8 @@ cannot see (narrow forward field of view).
 MLS-V3 (stand-in for OctoMap + RRT*): a *persistent* global log-odds voxel map
 that accumulates every depth frame, and RRT* with path shortcutting over it.
 
-Both inflate obstacles by the vehicle radius plus a margin, and both fall back
-to the straight line when no path is found (logged by the caller as a replan).
+Both inflate obstacles by the vehicle radius plus a margin, and both hold
+position when no path is found, then replan.
 """
 
 from __future__ import annotations
@@ -99,6 +99,18 @@ class InflatedGrid:
                 self.blocked.add((a + i, b + j, c + k))
         self.floor_d = ground_d - min_clearance  # stay at least this high in transit
 
+    def without_near(self, p: Sequence[float], radius: float) -> "InflatedGrid":
+        """Copy with the blocked cells within ``radius`` of ``p`` cleared, so a vehicle
+        that already sits in an inflated zone (or a spurious voxel) can plan its way out."""
+        g = InflatedGrid.__new__(InflatedGrid)
+        g.res, g.vmap, g.floor_d = self.res, self.vmap, self.floor_d
+        c = self.vmap.key(p)
+        r = int(math.ceil(radius / self.res))
+        near = {(c[0] + i, c[1] + j, c[2] + k) for i in range(-r, r + 1) for j in range(-r, r + 1)
+                for k in range(-r, r + 1)}
+        g.blocked = self.blocked - near
+        return g
+
     def free(self, p: Sequence[float]) -> bool:
         return self.vmap.key(p) not in self.blocked
 
@@ -122,13 +134,39 @@ def shortcut(path: List[np.ndarray], grid: InflatedGrid) -> List[np.ndarray]:
     return out
 
 
-class LocalAStarPlanner:
+class _MapPlannerBase:
+    """Map bookkeeping shared by V2 and V3: cached inflated grid, path checks."""
+
+    map: VoxelMap
+    radius: float
+
+    def integrate(self, origin, hits, frees, t) -> None:
+        self.map.integrate(origin, hits, frees, t)
+        self._grid = None
+
+    def grid(self) -> "InflatedGrid":
+        if getattr(self, "_grid", None) is None:
+            self._grid = InflatedGrid(self.map, self.radius)
+        return self._grid
+
+    def grid_from(self, start: np.ndarray) -> "InflatedGrid":
+        g = self.grid()
+        return g if g.free(start) else g.without_near(start, self.radius)
+
+    def blocked(self, pos: np.ndarray, path: List[np.ndarray]) -> bool:
+        """True if the remaining path now crosses a known obstacle (triggers a replan)."""
+        g = self.grid_from(pos)
+        pts = [np.asarray(pos, dtype=float)] + [np.asarray(p, dtype=float) for p in path]
+        return any(not g.segment_free(a, b) for a, b in zip(pts[:-1], pts[1:]))
+
+
+class LocalAStarPlanner(_MapPlannerBase):
     """MLS-V2: local, short-memory voxel map + budgeted A*."""
 
     name = "v2-local-astar"
 
     def __init__(self, resolution: float = 0.5, window_m: float = 12.0, memory_s: float = 6.0,
-                 radius: float = 0.9, max_nodes: int = 20000, horizon_m: float = 10.0) -> None:
+                 radius: float = 1.2, max_nodes: int = 60000, horizon_m: float = 10.0) -> None:
         self.map = VoxelMap(resolution, decay_s=memory_s, window_m=window_m)
         self.radius = radius
         self.max_nodes = max_nodes
@@ -136,12 +174,9 @@ class LocalAStarPlanner:
         self.fallbacks = 0
         self.plans = 0
 
-    def integrate(self, origin, hits, frees, t) -> None:
-        self.map.integrate(origin, hits, frees, t)
-
     def plan(self, start: np.ndarray, goal: np.ndarray) -> List[np.ndarray]:
         self.plans += 1
-        grid = InflatedGrid(self.map, self.radius)
+        grid = self.grid_from(start)
         if grid.segment_free(start, goal):
             return [goal]
         # Local goal: the point on the line to the goal at the horizon distance.
@@ -158,8 +193,9 @@ class LocalAStarPlanner:
                     break
         path = self._astar(grid, start, sub_goal)
         if path is None:
+            # No way forward known: hold and wait for the map/replan (EGO-Planner also stops).
             self.fallbacks += 1
-            return [goal]
+            return [np.asarray(start, dtype=float)]
         path = shortcut(path, grid)
         if np.linalg.norm(path[-1] - goal) > 1e-6:
             path = path + [goal]
@@ -211,12 +247,12 @@ class LocalAStarPlanner:
         return None
 
 
-class GlobalRRTStarPlanner:
+class GlobalRRTStarPlanner(_MapPlannerBase):
     """MLS-V3: persistent global log-odds map + RRT* with shortcutting."""
 
     name = "v3-global-rrtstar"
 
-    def __init__(self, resolution: float = 0.5, radius: float = 0.9, iterations: int = 2500,
+    def __init__(self, resolution: float = 0.5, radius: float = 1.2, iterations: int = 2500,
                  step_m: float = 2.0, goal_bias: float = 0.15, seed: int = 0) -> None:
         self.map = VoxelMap(resolution)
         self.radius = radius
@@ -227,20 +263,17 @@ class GlobalRRTStarPlanner:
         self.fallbacks = 0
         self.plans = 0
 
-    def integrate(self, origin, hits, frees, t) -> None:
-        self.map.integrate(origin, hits, frees, t)
-
     def plan(self, start: np.ndarray, goal: np.ndarray) -> List[np.ndarray]:
         self.plans += 1
         start = np.asarray(start, dtype=float)
         goal = np.asarray(goal, dtype=float)
-        grid = InflatedGrid(self.map, self.radius)
+        grid = self.grid_from(start)
         if grid.segment_free(start, goal):
             return [goal]
         path = self._rrt_star(grid, start, goal)
         if path is None:
             self.fallbacks += 1
-            return [goal]
+            return [start.copy()]
         return shortcut(path, grid)[1:]
 
     def _rrt_star(self, grid: InflatedGrid, start: np.ndarray, goal: np.ndarray):

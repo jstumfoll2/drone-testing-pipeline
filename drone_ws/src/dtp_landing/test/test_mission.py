@@ -103,3 +103,14 @@ def test_robust_to_dropped_detections(seed):
     m = make(target=(21.0, 9.0))
     cmd, pos = fly(m, [np.array([20.0, 10.0, 0.0])], seen_prob=0.4, seed=seed)
     assert cmd.kind == "done", m.log
+
+
+def test_stuck_recovery_climbs_over():
+    def planner(start, goal):
+        # "No path" (hold) until the vehicle is above 12 m, e.g. a wall it can only overfly.
+        return [goal] if -start[2] > 12.0 else [start.copy()]
+
+    m = Mission(MissionConfig(target_ned=(20.0, 10.0)), planner=planner)
+    cmd, pos = fly(m, [np.array([20.0, 10.0, 0.0])])
+    assert cmd.kind == "done", m.log
+    assert any("stuck" in e for _, e in m.log)
