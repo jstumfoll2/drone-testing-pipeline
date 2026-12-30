@@ -1,0 +1,34 @@
+# PX4 v1.17 parameters for flying this pipeline indoors under motion capture
+# (Phase 3). Use INSTEAD of x500_dtp.txt: copy to the SD card as /etc/config.txt.
+#
+# The EKF2 lines match INDOOR_PX4_PARAMS in dtp_test/run_scenario.py, which the
+# simulated indoor tests fly with (tests check the two agree). Mocap poses reach
+# PX4 as /fmu/in/vehicle_visual_odometry (see dtp_test/mocap_bridge.py for the
+# NED/FRD conversion a real mocap bridge must do).
+# Check every value against the PX4 parameter reference for your firmware.
+
+# Companion computer on TELEM2
+param set-default UXRCE_DDS_CFG 102
+param set-default SER_TEL2_BAUD 921600
+param set-default COM_OF_LOSS_T 1.0
+
+# Position from motion capture, no GPS, no magnetometer
+param set-default EKF2_GPS_CTRL 0
+param set-default EKF2_EV_CTRL 11
+param set-default EKF2_HGT_REF 3
+param set-default EKF2_MAG_TYPE 5
+# Mocap latency in ms. 0 is right for the simulation; MEASURE it on the real
+# system (typically 5-20 ms end to end) and set it here.
+param set-default EKF2_EV_DELAY 0
+
+# Slow and small: the room, not the sky
+param set-default MPC_XY_VEL_MAX 1.5
+param set-default MPC_Z_VEL_MAX_UP 1.0
+param set-default MPC_Z_VEL_MAX_DN 0.75
+param set-default GF_ACTION 5
+param set-default GF_MAX_HOR_DIST 10
+param set-default GF_MAX_VER_DIST 4
+
+# Data-link loss lands in place indoors (no return-to-home in a room)
+param set-default NAV_DLL_ACT 3
+param set-default COM_DISARM_LAND 2

@@ -102,6 +102,7 @@ def main(argv=None) -> int:
     req_px4 = bool(p("require_px4_checks", True).value)
     out = str(p("json_out", "").value)
     image_topic = str(p("image_topic", "/dtp/cam_down/image_raw").value)
+    info_topic = str(p("camera_info_topic", "/dtp/cam_down/camera_info").value)
     obs = {"camera_msgs": 0, "mocap_msgs": 0}
 
     def on_status(m):
@@ -126,7 +127,7 @@ def main(argv=None) -> int:
     node.create_subscription(BatteryStatus, _px4_topic("/fmu/out/battery_status", BatteryStatus),
                              lambda m: obs.__setitem__("battery", float(m.remaining)), q)
     node.create_subscription(Image, image_topic, count("camera_msgs"), qos_profile_sensor_data)
-    node.create_subscription(CameraInfo, "/dtp/cam_down/camera_info",
+    node.create_subscription(CameraInfo, info_topic,
                              lambda m: obs.__setitem__("camera_info", True), qos_profile_sensor_data)
     node.create_subscription(VehicleOdometry, _px4_topic("/fmu/in/vehicle_visual_odometry", VehicleOdometry),
                              count("mocap_msgs"), qos_profile_sensor_data)
