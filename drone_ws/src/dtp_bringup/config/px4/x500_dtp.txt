@@ -1,0 +1,39 @@
+# PX4 v1.17 parameters for an X500-class vehicle running this pipeline outdoors.
+#
+# Copy to the flight controller's SD card as /etc/config.txt (create the etc/
+# folder). PX4 runs it at every boot; `set-default` changes the default value,
+# so a value set later in QGroundControl still wins.
+#
+# Simulation runs override some failsafes (NAV_DLL_ACT 0, NAV_RCL_ACT 0,
+# COM_RCL_EXCEPT 4) because they fly with no ground station or RC. Those
+# overrides are deliberately NOT here: a real flight keeps its failsafes.
+# Check every value against the PX4 parameter reference for your firmware.
+
+# Companion computer: uXRCE-DDS client on TELEM2 at 921600 baud
+# (matches hil.launch.py / real.launch.py link:=serial baud:=921600)
+param set-default UXRCE_DDS_CFG 102
+param set-default SER_TEL2_BAUD 921600
+
+# Offboard control: what PX4 does when the companion stops sending setpoints
+param set-default COM_OF_LOSS_T 1.0
+
+# Same speed limit the simulated campaigns flew with
+param set-default MPC_XY_VEL_MAX 5.0
+
+# Failsafes: data-link loss returns home; geofence returns home
+param set-default NAV_DLL_ACT 2
+param set-default GF_ACTION 3
+param set-default GF_MAX_HOR_DIST 100
+param set-default GF_MAX_VER_DIST 30
+param set-default RTL_RETURN_ALT 20
+
+# PX4 precision landing (landing_version:=pld): LANDING_TARGET over MAVLink
+param set-default PLD_HACC_RAD 0.2
+param set-default PLD_FAPPR_ALT 0.1
+param set-default PLD_SRCH_ALT 10
+param set-default PLD_SRCH_TOUT 10
+param set-default PLD_BTOUT 5
+param set-default PLD_MAX_SRCH 3
+
+# Disarm 2 s after landing is detected
+param set-default COM_DISARM_LAND 2
