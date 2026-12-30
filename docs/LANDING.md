@@ -111,3 +111,20 @@ than 7 or collides more than once. Locally:
 
     ros2 run dtp_test campaign run --set regression --out results/regress
     ros2 run dtp_test campaign check results/regress
+
+## Learned detector (optional)
+
+`--detector learned` (run_scenario, campaign, and the `detector` input of the
+landing-campaign workflow) swaps the enhanced ArUco detector for a small CNN
+that proposes marker candidates, each then decoded with ArUco from an upscaled
+crop. It stands in for the paper's TPH-YOLO, whose weights were never
+published. The default stays `aruco`, so the regression floors and the 900-run
+campaign baseline are unchanged.
+
+- Dataset: `tools/detector/render_dataset.py` renders labelled down-camera
+  frames from generated worlds (2,880 images from 48 worlds for the shipped model).
+- Training: `tools/detector/train.py` (PyTorch, CPU is enough) exports
+  `drone_ws/src/dtp_perception/models/marker_net.onnx`, run with OpenCV's DNN module.
+- Held-out worlds: 96% precision, 72% recall at threshold 0.35 (recall counts
+  markers down to 3 px, which ArUco cannot decode either).
+- Without the model file the node falls back to enhanced ArUco.

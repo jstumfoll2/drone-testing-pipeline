@@ -74,7 +74,7 @@ def cmd_run(a) -> int:
         if os.path.exists(out) and not a.force:
             continue
         for attempt in range(2):  # retry infrastructure errors once
-            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record, a.hil)
+            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record, a.hil, a.detector)
             if "error" not in res:
                 break
         sc = res.get("score", {})
@@ -230,6 +230,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--force", action="store_true")
     r.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                    help="record an MCAP flight bag per run")
+    r.add_argument("--detector", default="aruco", choices=["aruco", "learned"],
+                   help="marker detector; aruco is the baseline the campaigns and floors use")
     r.add_argument("--hil", default="", help="simulated-HIL profile (preset or JSON); empty = SIL")
     r.add_argument("--set", default="full", choices=["full", "regression", "indoor"],
                    help="regression = the 8 fixed scenarios checked on landing-code PRs; "
