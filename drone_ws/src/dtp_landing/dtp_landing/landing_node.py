@@ -73,8 +73,17 @@ class LandingNode(Node):
         p("target_enu", [0.0, 0.0, 0.0])  # GPS estimate of the landing site, world ENU
         p("cruise_alt_m", 10.0)
         p("search_alt_m", 8.0)
+        p("centre_tolerance_m", 0.35)  # horizontal error allowed before stepping down
+        p("final_descent_alt_m", 1.5)  # hand over to PX4 Land below this height
+        p("descent_step_m", 1.0)
+        p("spiral_max_radius_m", 9.0)  # search spiral; small indoors where the site is surveyed
+        p("spiral_step_m", 2.5)
         p("cruise_speed_mps", 3.0)
         p("mission_timeout_s", 300.0)
+        # PX4 evaluates pre_flight_checks_pass for its current mode (Hold), which needs a
+        # global position. Indoors (no GPS) that never passes; wait for a valid local
+        # position instead and let PX4 run its offboard arming checks when we arm.
+        p("wait_for_px4_checks", True)
         p("down_cam_offset_frd", [0.0, 0.0, -0.10])
         p("fwd_cam_offset_frd", [0.12, -0.03, -0.242])
         p("depth_stride", 2)
@@ -85,11 +94,17 @@ class LandingNode(Node):
         g = lambda n: self.get_parameter(n).value  # noqa: E731
 
         self.version = str(g("version")).lower()
+        self.wait_px4 = bool(g("wait_for_px4_checks"))
         target_ned = enu_to_ned(g("target_enu"))
         cfg = MissionConfig(target_ned=(float(target_ned[0]), float(target_ned[1])),
                             ground_d=float(target_ned[2]),
                             cruise_alt_m=float(g("cruise_alt_m")),
                             search_alt_m=float(g("search_alt_m")),
+                            centre_tolerance_m=float(g("centre_tolerance_m")),
+                            final_descent_alt_m=float(g("final_descent_alt_m")),
+                            descent_step_m=float(g("descent_step_m")),
+                            spiral_max_radius_m=float(g("spiral_max_radius_m")),
+                            spiral_step_m=float(g("spiral_step_m")),
                             cruise_speed_mps=float(g("cruise_speed_mps")),
                             mission_timeout_s=float(g("mission_timeout_s")),
                             precland_handover=self.version == "pld")
@@ -148,6 +163,9 @@ class LandingNode(Node):
                                  _px4_topic("/fmu/out/vehicle_land_detected", VehicleLandDetected),
                                  self._on_land, qos)
         self.create_subscription(PoseArray, "/dtp/marker/detections", self._on_dets, 10)
+        # Independent safety layer (dtp_test.safety_monitor): on abort, stand down at once
+        # and leave the vehicle to it (it brakes, then lands; or the kill switch disarmed it).
+        self.create_subscription(String, "/dtp/safety/abort", self._on_safety_abort, 10)
         if self.map_planner is not None:
             self.create_subscription(CameraInfo, "/dtp/cam_fwd/camera_info", self._on_depth_info,
                                      qos_profile_sensor_data)
@@ -308,7 +326,8 @@ class LandingNode(Node):
         offboard = s.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
 
         if self.t_start is None:
-            if not s.pre_flight_checks_pass:
+            ready = s.pre_flight_checks_pass if self.wait_px4 else self.pos is not None
+            if not ready:
                 self.get_logger().info("waiting for pre-flight checks...", throttle_duration_sec=5.0)
                 return
             self.t_start = now
@@ -369,6 +388,13 @@ class LandingNode(Node):
             if not armed:
                 self._command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
             self.last_cmd_t = now
+
+    def _on_safety_abort(self, msg: String) -> None:
+        if self.finished:
+            return
+        self.mission.failure_reason = f"safety abort: {msg.data}"
+        self.get_logger().warn(f"safety abort ({msg.data}): landing system standing down")
+        self._finish(False)
 
     def _finish(self, ok: bool) -> None:
         self.finished = True

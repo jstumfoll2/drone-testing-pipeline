@@ -8,6 +8,10 @@ blackouts (frames go dark, as on lens cover or auto-exposure failure).
   ros2 run dtp_test sensor_faults --ros-args -p latency_ms:=60 -p drop:=0.05 \
       -p freeze:="[30.0, 3.0]" -r in:=/dtp/cam_down/image_raw -r out:=/dtp/cam_down/image_hil
 
+``blackout_on_state`` (e.g. "descent") with ``blackout_after_s`` and
+``blackout_dur_s`` darkens the camera relative to the landing system entering
+that state (``/dtp/landing/state``): the marker-loss tests use it.
+
 Window parameters are flat lists [start_s, duration_s, start_s, duration_s, ...]
 in sim seconds from the first frame. Timestamps are kept, so downstream latency
 measurements see the injected delay.
@@ -59,6 +63,7 @@ def main(argv=None) -> int:
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Image
+    from std_msgs.msg import String
 
     class SensorFaults(Node):
         def __init__(self):
@@ -74,6 +79,19 @@ def main(argv=None) -> int:
             self.last_good = None
             self.create_timer(0.005, self.flush)
             self.create_timer(10.0, self.report)
+            self.on_state = str(p("blackout_on_state", "").value)
+            self.state_after = float(p("blackout_after_s", 0.0).value)
+            self.state_dur = float(p("blackout_dur_s", 0.0).value)
+            if self.on_state:
+                self.create_subscription(String, "/dtp/landing/state", self.on_landing_state, 10)
+
+        def on_landing_state(self, msg) -> None:
+            if msg.data == self.on_state and self.t0 is not None:
+                start = self.now() - self.t0 + self.state_after
+                self.model.blackout.append((start, self.state_dur))
+                self.get_logger().info(f"FAULTS blackout scheduled at +{start:.1f}s for {self.state_dur}s "
+                                       f"(state {msg.data})")
+                self.on_state = ""  # once
 
         def now(self) -> float:
             return self.get_clock().now().nanoseconds / 1e9

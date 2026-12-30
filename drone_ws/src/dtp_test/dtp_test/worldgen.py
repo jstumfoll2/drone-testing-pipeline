@@ -84,6 +84,12 @@ class ScenarioSpec:
     weather: Weather = field(default_factory=Weather)
     cruise_alt_m: float = 10.0
     dictionary: str = "DICT_4X4_50"
+    # Indoor (Phase 3) fields; outdoor scenarios keep the defaults.
+    environment: str = "outdoor"  # "outdoor" | "indoor"
+    search_alt_m: float = 8.0
+    success_radius_m: float = 0.5
+    test: str = "landing"  # indoor test case, see dtp_test.indoor.INDOOR_TESTS
+    geofence: Optional[List[float]] = None  # [x_min, x_max, y_min, y_max, z_max] world ENU
 
     @property
     def world_name(self) -> str:
@@ -384,13 +390,16 @@ def write_world(spec: ScenarioSpec, out_dir: str, include_vehicle: bool = True) 
         "<model name='ground_plane'><static>true</static><link name='link'>"
         "<collision name='collision'><geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry></collision>"
         "<visual name='visual'><geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>"
-        f"{_material((0.42, 0.5, 0.36))}</visual></link></model>",
+        f"{_material((0.55, 0.55, 0.53) if spec.environment == 'indoor' else (0.42, 0.5, 0.36))}"
+        "</visual></link></model>",
         _pad_sdf("target_pad", spec.target, textures[spec.target.marker_id]),
     ]
     for i, d in enumerate(spec.decoys):
         parts.append(_pad_sdf(f"decoy_pad{i}", d, textures[d.marker_id]))
     for i, o in enumerate(spec.obstacles):
         parts.append(_obstacle_sdf(i, o))
+    if spec.environment == "indoor":
+        parts.append(_indoor_lights(spec))
     if include_vehicle:
         write_vehicle(out_dir, w.camera_noise_std)
         parts.append(f"<include><uri>model://{VEHICLE_MODEL}</uri><name>{VEHICLE_INSTANCE}</name>"
@@ -409,6 +418,22 @@ def write_world(spec: ScenarioSpec, out_dir: str, include_vehicle: bool = True) 
     with open(os.path.join(out_dir, f"{spec.world_name}.json"), "w") as f:
         json.dump(spec.to_dict(), f, indent=1)
     return path
+
+
+def _indoor_lights(spec: ScenarioSpec) -> str:
+    """Grid of ceiling point lights over the obstacles' extent (the sun is dimmed indoors)."""
+    xs = [o.x for o in spec.obstacles if o.role == "wall"] or [0.0]
+    ys = [o.y for o in spec.obstacles if o.role == "wall"] or [0.0]
+    out = []
+    k = 0
+    for x in np.arange(min(xs) + 3, max(xs) - 1, 6.0):
+        for y in np.arange(min(ys) + 3, max(ys) - 1, 6.0):
+            out.append(f"<light type='point' name='lamp{k}'><pose>{x:.1f} {y:.1f} 5.6 0 0 0</pose>"
+                       "<diffuse>0.8 0.8 0.75 1</diffuse><specular>0.1 0.1 0.1 1</specular>"
+                       "<attenuation><range>14</range><constant>0.3</constant><linear>0.05</linear>"
+                       "<quadratic>0.005</quadratic></attenuation><cast_shadows>false</cast_shadows></light>")
+            k += 1
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- geometry for scoring

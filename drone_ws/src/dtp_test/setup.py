@@ -28,6 +28,9 @@ setup(
             "flight_report = dtp_test.flight_report:main",
             "sensor_faults = dtp_test.sensor_faults:main",
             "link_emulator = dtp_test.link_emulator:main",
+            "mocap_bridge = dtp_test.mocap_bridge:main",
+            "safety_monitor = dtp_test.safety_monitor:main",
+            "preflight = dtp_test.preflight:main",
         ],
     },
 )
