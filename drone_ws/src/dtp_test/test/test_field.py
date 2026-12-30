@@ -51,3 +51,15 @@ def test_field_report_bins_success_and_error():
 def test_field_jobs_cover_sites_by_flights():
     js = jobs(2, 5, ["v3"], 1, "field")
     assert len(js) == 10 and {m for m, *_ in js} == {0, 1}
+
+
+def test_field_worlds_have_valid_light_colours(tmp_path):
+    import re
+
+    from dtp_test.worldgen import write_world
+    for i in range(40):
+        spec, _ = generate_field_scenario(i % 2, i)
+        sdf = open(write_world(spec, str(tmp_path / spec.name), include_vehicle=False)).read()
+        for tag in ("diffuse", "specular", "ambient"):
+            for m in re.findall(rf"<{tag}>([^<]+)</{tag}>", sdf):
+                assert all(0.0 <= float(v) <= 1.0 for v in m.split()), (spec.name, tag, m)

@@ -9,7 +9,7 @@ distributions binned by each factor.
 |---|---|
 | Site | 0 = open field (no obstacles), 1 = cluttered (the SIL campaign's layouts) |
 | Wind | mean 0-10 m/s from any direction, gusts 0-4 m/s |
-| Light | sun elevation 8-80 deg, intensity 0.5-1.2, ambient 0.15-0.5 |
+| Light | sun elevation 8-80 deg, intensity 0.5-1.0, ambient 0.15-0.5 |
 | Camera noise | 0-0.03 |
 | GPS error of the landing-site estimate | 1-8 m |
 | GPS dropout | 30% of flights: no fix for 5-15 s, starting 15-40 s into the flight |

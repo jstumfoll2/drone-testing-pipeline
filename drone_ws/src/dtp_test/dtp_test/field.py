@@ -56,7 +56,7 @@ def generate_field_scenario(site: int, idx: int, base_seed: int = 4400) -> Tuple
         wind_mps=wind, wind_dir_rad=float(rng.uniform(0, 2 * math.pi)),
         gust_mps=float(rng.uniform(0.0, 4.0)),
         sun_elevation_deg=float(rng.uniform(8.0, 80.0)), sun_azimuth_deg=float(rng.uniform(0, 360)),
-        sun_intensity=float(rng.uniform(0.5, 1.2)), ambient=float(rng.uniform(0.15, 0.5)),
+        sun_intensity=float(rng.uniform(0.5, 1.0)), ambient=float(rng.uniform(0.15, 0.5)),
         camera_noise_std=float(rng.uniform(0.0, 0.03)))
     spec.cruise_alt_m = float(rng.uniform(10.0, 12.0))
 
