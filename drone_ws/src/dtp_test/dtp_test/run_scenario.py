@@ -196,9 +196,10 @@ def _stop(procs) -> None:
 
 
 def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: str,
-        timeout_s: float, keep: bool, record: str = "", hil: str = "") -> dict:
+        timeout_s: float, keep: bool, record: str = "", hil: str = "", detector: str = "aruco") -> dict:
     """``record``: "" (off), "state" (no images) or "images" (also camera and depth frames).
-    ``hil``: simulated-HIL profile (preset name or JSON path, see dtp_test.hil); "" = SIL."""
+    ``hil``: simulated-HIL profile (preset name or JSON path, see dtp_test.hil); "" = SIL.
+    ``detector``: "aruco" (the campaign baseline) or "learned" (CNN candidates + ArUco decode)."""
     profile = load_profile(hil)
     name = f"{spec.name}_{version}_r{run_idx}"
     run_dir = os.path.abspath(os.path.join(out_dir, "runs", name))
@@ -227,7 +228,7 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
     })
     procs = []
     started = time.time()
-    result: dict = {"name": name, "scenario": spec.name, "version": version, "run": run_idx,
+    result: dict = {"name": name, "scenario": spec.name, "version": version, "run": run_idx, "detector": detector,
                     "adverse": spec.weather.adverse}
     if profile.name != "sil":
         result["hil"] = profile.to_dict()
@@ -331,6 +332,7 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "-p", "use_sim_time:=true", "-p", f"marker_length_m:={t.length_m}",
             "-p", f"target_id:={t.marker_id}", "-p", f"dictionary:={spec.dictionary}",
             "-p", f"enhance:={'true' if version in ('v2', 'v3') else 'false'}",
+            "-p", f"detector:={detector}",
             "-r", f"image:={cam_topic}", "-r", "camera_info:=/dtp/cam_down/camera_info",
             "-r", "marker_pose:=/dtp/marker/pose", "-r", "marker_detections:=/dtp/marker/detections"]),
             logs["detector"], env))
@@ -512,6 +514,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep generated textures/models")
     ap.add_argument("--indoor", type=int, default=None, help="indoor layout id (Phase 3) instead of --map")
     ap.add_argument("--test", default="landing", choices=INDOOR_TESTS, help="indoor test case")
+    ap.add_argument("--detector", default="aruco", choices=["aruco", "learned"])
     ap.add_argument("--hil", default="", help="simulated-HIL profile: preset name (dtp_test.hil.PRESETS) or JSON")
     ap.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                     help="record an MCAP flight bag (state topics; 'images' adds camera frames)")
@@ -523,7 +526,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         spec = (generate_indoor_scenario(a.indoor, a.test) if a.indoor is not None
                 else generate_scenario(a.map, a.scenario))
-    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record, a.hil)
+    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record, a.hil, a.detector)
     s = res.get("score", {})
     print(f"[dtp] {res['name']}: {s.get('outcome', 'ERROR')} ({s.get('detail', res.get('error'))}) "
           f"err={s.get('landing_error_m')} sim={res.get('sim_duration_s')}s rtf={res.get('rtf')}")

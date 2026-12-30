@@ -28,6 +28,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_
 from sensor_msgs.msg import CameraInfo, Image
 
 from dtp_perception.aruco_core import ArucoPoseEstimator
+from dtp_perception.learned_detector import LearnedMarkerDetector
 
 
 class MarkerDetectorNode(Node):
@@ -39,6 +40,9 @@ class MarkerDetectorNode(Node):
         self.declare_parameter("publish_debug_image", False)
         self.declare_parameter("enhance", False)  # V2/V3 robust front end
         self.declare_parameter("optical_frame_id", "")  # override header frame if set
+        # "aruco" (V1, or V2/V3 with enhance) or "learned" (CNN candidates + crop decode)
+        self.declare_parameter("detector", "aruco")
+        self.declare_parameter("model_path", "")  # empty = installed models/marker_net.onnx
 
         target_id = self.get_parameter("target_id").value
         self._estimator_args = dict(
@@ -47,6 +51,8 @@ class MarkerDetectorNode(Node):
             target_id=None if target_id < 0 else int(target_id),
             enhance=bool(self.get_parameter("enhance").value),
         )
+        self._kind = str(self.get_parameter("detector").value)
+        self._model_path = str(self.get_parameter("model_path").value) or None
         self._estimator: ArucoPoseEstimator | None = None
         self._bridge = CvBridge()
         self._debug = bool(self.get_parameter("publish_debug_image").value)
@@ -77,7 +83,14 @@ class MarkerDetectorNode(Node):
         k = np.array(msg.k, dtype=float).reshape(3, 3)
         d = np.array(msg.d, dtype=float) if len(msg.d) else np.zeros(5)
         if self._estimator is None:
-            self._estimator = ArucoPoseEstimator(k, d, **self._estimator_args)
+            if self._kind == "learned":
+                args = {k_: v for k_, v in self._estimator_args.items() if k_ != "enhance"}
+                self._estimator = LearnedMarkerDetector(k, d, model_path=self._model_path, **args)
+                self.get_logger().info(
+                    f"learned detector: model {self._estimator.model_path} "
+                    f"({'loaded' if self._estimator.has_model else 'MISSING, using enhanced ArUco'})")
+            else:
+                self._estimator = ArucoPoseEstimator(k, d, **self._estimator_args)
             self.get_logger().info(f"camera intrinsics received: fx={k[0, 0]:.1f}")
         else:
             self._estimator.update_camera(k, d)
