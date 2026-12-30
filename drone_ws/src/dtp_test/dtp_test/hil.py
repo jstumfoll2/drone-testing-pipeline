@@ -101,7 +101,18 @@ PRESETS = {
 }
 
 
-def load_profile(name_or_path: str) -> HilProfile:
+def with_faults(base: HilProfile, faults: List[Px4Fault]) -> HilProfile:
+    """``base`` (compute, link, camera) plus extra PX4 faults, e.g. a field flight's GPS dropout."""
+    d = base.to_dict()
+    d["px4_faults"] = d.get("px4_faults", []) + [asdict(f) for f in faults]
+    if faults and base.name == "sil":
+        d["name"] = "field"
+    return HilProfile.from_dict(d)
+
+
+def load_profile(name_or_path) -> HilProfile:
+    if isinstance(name_or_path, HilProfile):
+        return name_or_path
     if not name_or_path:
         return PRESETS["sil"]
     if name_or_path in PRESETS:
