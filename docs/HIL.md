@@ -27,6 +27,8 @@ profile and what it measured.
 | `jetson_degraded` | `orin_nano` | 25 ± 15 ms, 2% loss, a 1.5 s outage at 40 s | +90 ms, 10% drops, a 2 s freeze at 32 s | none |
 | `jetson_gps_loss` | `orin_nano` | as bench | as bench | GPS off at 30 s, back at 45 s |
 
+In gz SITL, PX4's `failure gps off` command is not acknowledged and changes nothing, so GPS faults are applied through `SIM_GPS_USED` instead (0 = no fix, 10 = normal). Other units still use `failure`.
+
 A JSON file with the same fields works as a custom profile:
 
 ```json

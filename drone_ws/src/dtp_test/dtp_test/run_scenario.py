@@ -171,6 +171,19 @@ def _indoor_extras(spec: ScenarioSpec, traj, run_dir: str) -> dict:
     return out
 
 
+def _fault_cmd(build: str, f) -> List[str]:
+    """PX4 shell command for one injected fault.
+
+    PX4's ``failure`` command only gets an acknowledgement in gz SITL for motors
+    and the simulated battery; a GPS failure times out and changes nothing. GPS
+    loss is therefore simulated the way PX4's gz bridge allows: SIM_GPS_USED < 4
+    makes it publish "no fix" (0 satellites), and the default 10 restores the fix.
+    """
+    if f.unit == "gps" and f.kind in ("off", "ok"):
+        return [os.path.join(build, "bin", "px4-param"), "set", "SIM_GPS_USED", "0" if f.kind == "off" else "10"]
+    return [os.path.join(build, "bin", "px4-failure"), f.unit, f.kind, "-i", str(f.instance)]
+
+
 def _flat(windows) -> str:
     """[(start, dur), ...] -> ROS list parameter text (a no-op window if empty)."""
     vals = [v for w in windows for v in w] or [0.0, 0.0]
@@ -405,11 +418,11 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
                 sim_start = now
             while pending_faults and now - sim_start >= pending_faults[0].at_s:
                 f = pending_faults.pop(0)
-                out = subprocess.run([os.path.join(build, "bin", "px4-failure"), f.unit, f.kind,
-                                      "-i", str(f.instance)], cwd=os.path.join(build, "rootfs"),
+                out = subprocess.run(_fault_cmd(build, f), cwd=os.path.join(build, "rootfs"),
                                      env=env, capture_output=True, text=True)
                 fault_log.append({"at_s": round(now - sim_start, 1), "unit": f.unit, "kind": f.kind,
-                                  "rc": out.returncode})
+                                  "rc": out.returncode,
+                                  **({"msg": (out.stdout + out.stderr).strip()[-300:]} if out.returncode else {})})
             if indoor and spec.test == "kill_switch" and kill_sent is None and traj:
                 high_since = (high_since or now) if traj[-1][3] > 2.0 else None
                 if high_since is not None and now - high_since > 2.0:
@@ -514,19 +527,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--keep", action="store_true", help="keep generated textures/models")
     ap.add_argument("--indoor", type=int, default=None, help="indoor layout id (Phase 3) instead of --map")
     ap.add_argument("--test", default="landing", choices=INDOOR_TESTS, help="indoor test case")
+    ap.add_argument("--field", type=int, default=None, help="randomised field flight index (Phase 4) instead of --map")
+    ap.add_argument("--site", type=int, default=0, choices=[0, 1], help="field site: 0 open, 1 cluttered")
     ap.add_argument("--detector", default="aruco", choices=["aruco", "learned"])
     ap.add_argument("--hil", default="", help="simulated-HIL profile: preset name (dtp_test.hil.PRESETS) or JSON")
     ap.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                     help="record an MCAP flight bag (state topics; 'images' adds camera frames)")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
+    hil = a.hil
     if a.spec:
         with open(a.spec) as f:
             spec = ScenarioSpec.from_dict(json.load(f))
+    elif a.field is not None:
+        from dtp_test.field import generate_field_scenario
+        from dtp_test.hil import load_profile, with_faults
+        spec, fp = generate_field_scenario(a.site, a.field)
+        hil = with_faults(load_profile(a.hil), fp.px4_faults)
     else:
         spec = (generate_indoor_scenario(a.indoor, a.test) if a.indoor is not None
                 else generate_scenario(a.map, a.scenario))
-    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record, a.hil, a.detector)
+    res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record, hil, a.detector)
     s = res.get("score", {})
     print(f"[dtp] {res['name']}: {s.get('outcome', 'ERROR')} ({s.get('detail', res.get('error'))}) "
           f"err={s.get('landing_error_m')} sim={res.get('sim_duration_s')}s rtf={res.get('rtf')}")

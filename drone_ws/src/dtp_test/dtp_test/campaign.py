@@ -65,16 +65,22 @@ def cmd_run(a) -> int:
     print(f"[dtp] shard {a.shard}/{a.of}: {len(mine)} of {len(all_jobs)} runs", flush=True)
     failures = 0
     for (m, s, v, r) in mine:
+        hil = a.hil
         if a.set == "indoor":
             from dtp_test.indoor import INDOOR_TESTS, generate_indoor_scenario
             spec = generate_indoor_scenario(m, INDOOR_TESTS[s])
+        elif a.set == "field":  # maps = sites (0 open, 1 cluttered), spm = flights per site
+            from dtp_test.field import generate_field_scenario
+            from dtp_test.hil import load_profile, with_faults
+            spec, fp = generate_field_scenario(m % 2, s)
+            hil = with_faults(load_profile(a.hil), fp.px4_faults)
         else:
             spec = generate_scenario(m, s)
         out = os.path.join(a.out, f"{spec.name}_{v}_r{r}.json")
         if os.path.exists(out) and not a.force:
             continue
         for attempt in range(2):  # retry infrastructure errors once
-            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record, a.hil, a.detector)
+            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record, hil, a.detector)
             if "error" not in res:
                 break
         sc = res.get("score", {})
@@ -176,9 +182,14 @@ def markdown(summary: dict) -> str:
 def cmd_aggregate(a) -> int:
     results = load_results(a.path)
     summary = aggregate(results)
+    md = markdown(summary)
+    if any(r.get("scenario", "").startswith("f") for r in results):
+        from dtp_test.field import field_report
+        for v in summary:
+            summary[v]["field"] = field_report([r for r in results if r.get("version") == v])
+            md += f"\n**{v.upper()} field distributions**\n\n```\n{json.dumps(summary[v]['field'], indent=1)}\n```\n"
     with open(os.path.join(a.path, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
-    md = markdown(summary)
     with open(os.path.join(a.path, "summary.md"), "w") as f:
         f.write(md)
     print(md)
@@ -233,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--detector", default="aruco", choices=["aruco", "learned"],
                    help="marker detector; aruco is the baseline the campaigns and floors use")
     r.add_argument("--hil", default="", help="simulated-HIL profile (preset or JSON); empty = SIL")
-    r.add_argument("--set", default="full", choices=["full", "regression", "indoor"],
+    r.add_argument("--set", default="full", choices=["full", "regression", "indoor", "field"],
                    help="regression = the 8 fixed scenarios checked on landing-code PRs; "
                         "indoor = --maps warehouse layouts x the 5 indoor tests (Phase 3)")
     r.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))

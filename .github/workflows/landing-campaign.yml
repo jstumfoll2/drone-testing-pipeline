@@ -33,6 +33,9 @@ on:
       detector:
         description: Marker detector (aruco = baseline, learned = CNN candidates + ArUco decode)
         default: "aruco"
+      scenario_set:
+        description: full (paper SIL), indoor (Phase 3; maps = layouts), field (Phase 4; maps = sites, scenarios_per_map = flights per site)
+        default: "full"
 
 concurrency:
   group: landing-campaign
@@ -102,7 +105,7 @@ jobs:
             --maps ${{ inputs.maps || '10' }} --spm ${{ inputs.scenarios_per_map || '10' }} \
             --runs ${{ inputs.runs || '1' }} --versions ${{ inputs.versions || 'v1,v2,v3' }} \
             --timeout ${{ inputs.timeout_s || '240' }} --hil "${{ inputs.hil_profile || 'sil' }}" \
-            --detector "${{ inputs.detector || 'aruco' }}" \
+            --detector "${{ inputs.detector || 'aruco' }}" --set "${{ inputs.scenario_set || 'full' }}" \
             --out results/landing
       - name: Logs of failed infrastructure runs
         if: always()
