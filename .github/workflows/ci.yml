@@ -67,6 +67,40 @@ jobs:
             --event-handlers console_direct+
           colcon test-result --verbose
 
+  colcon-arm64:
+    name: colcon build and test on arm64 (Jetson / companion computers)
+    runs-on: ubuntu-24.04-arm
+    container: ros:jazzy
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools and dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-vcstool python3-pytest \
+            python3-opencv python3-yaml ros-jazzy-cv-bridge ros-jazzy-ros-gz
+      - name: Import pinned sources
+        run: |
+          mkdir -p drone_ws/src/third_party
+          vcs import --skip-existing drone_ws/src < dtp.repos
+      - name: Build
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          cd drone_ws
+          rosdep update --rosdistro jazzy
+          rosdep install --from-paths src --ignore-src -y --rosdistro jazzy \
+            --skip-keys "px4_msgs px4_ros2_cpp px4_ros2_py" || true
+          colcon build --event-handlers console_cohesion+ \
+            --packages-up-to dtp_bringup px4_msgs microxrcedds_agent
+      - name: Test
+        shell: bash
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          cd drone_ws
+          colcon test --packages-select dtp_perception dtp_test dtp_landing dtp_bringup \
+            --event-handlers console_direct+
+          colcon test-result --verbose
+
   sim-smoke:
     name: Simulation smoke test (PX4 SITL + Gazebo)
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_sim)
