@@ -47,8 +47,12 @@ LATENCY_BUDGET_MS = {"detection_age_ms": 200.0, "control_period_ms": 150.0}
 
 
 def jobs(maps: int, spm: int, versions: List[str], runs: int, scenario_set: str = "full"):
-    pairs = (REGRESSION_SET if scenario_set == "regression"
-             else [(m, s) for m in range(maps) for s in range(spm)])
+    if scenario_set == "indoor":  # maps = warehouse layouts, every indoor test case in each
+        from dtp_test.indoor import INDOOR_TESTS
+        pairs = [(m, s) for m in range(maps) for s in range(len(INDOOR_TESTS))]
+    else:
+        pairs = (REGRESSION_SET if scenario_set == "regression"
+                 else [(m, s) for m in range(maps) for s in range(spm)])
     return [(m, s, v, r) for m, s in pairs for r in range(runs) for v in versions]
 
 
@@ -61,7 +65,11 @@ def cmd_run(a) -> int:
     print(f"[dtp] shard {a.shard}/{a.of}: {len(mine)} of {len(all_jobs)} runs", flush=True)
     failures = 0
     for (m, s, v, r) in mine:
-        spec = generate_scenario(m, s)
+        if a.set == "indoor":
+            from dtp_test.indoor import INDOOR_TESTS, generate_indoor_scenario
+            spec = generate_indoor_scenario(m, INDOOR_TESTS[s])
+        else:
+            spec = generate_scenario(m, s)
         out = os.path.join(a.out, f"{spec.name}_{v}_r{r}.json")
         if os.path.exists(out) and not a.force:
             continue
@@ -99,6 +107,7 @@ def aggregate(results: List[dict]) -> dict:
     errors = defaultdict(int)
     det_fn = defaultdict(lambda: [0, 0])
     lat = defaultdict(lambda: defaultdict(list))
+    indoor = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     for r in results:
         v = r["version"]
         if "error" in r or "score" not in r:
@@ -109,6 +118,10 @@ def aggregate(results: List[dict]) -> dict:
         by_v_cond[v]["adverse" if r.get("adverse") else "normal"].append(sc)
         details[v][f"{sc['outcome']}: {re.sub(r'obstacle [0-9]+ ', '', sc['detail'])}"] += 1
         m = r.get("mission") or {}
+        if "indoor" in r:
+            cell = indoor[v][r["indoor"]["test"]]
+            cell[0] += int(r["indoor"]["passed"])
+            cell[1] += 1
         for key, st in (m.get("latency") or {}).items():
             if st:
                 lat[v][key].append(st["p95"])
@@ -127,6 +140,8 @@ def aggregate(results: List[dict]) -> dict:
         fn, n = det_fn[v]
         s["detection_fn_pct"] = round(100.0 * fn / n, 2) if n else None
         s["paper"] = PAPER_SIL.get(v)
+        if indoor[v]:
+            s["indoor_tests"] = {t: {"passed": p, "runs": n} for t, (p, n) in sorted(indoor[v].items())}
         if lat[v]:
             # median over runs of each run's p95, against the HIL latency budget (docs/HIL.md)
             s["latency_p95_ms"] = {k: sorted(x)[len(x) // 2] for k, x in lat[v].items()}
@@ -152,6 +167,9 @@ def markdown(summary: dict) -> str:
             f"{c} {x['success_pct']}% success / {x['collision_pct']}% collision (n={x['runs']})"
             for c, x in s["by_condition"].items()))
         lines.append("  Outcomes: " + "; ".join(f"{k} x{n}" for k, n in s["outcome_details"].items()))
+        if s.get("indoor_tests"):
+            lines.append("  Indoor tests: " + ", ".join(
+                f"{t} {x['passed']}/{x['runs']}" for t, x in s["indoor_tests"].items()))
     return "\n".join(lines) + "\n"
 
 
@@ -213,8 +231,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                    help="record an MCAP flight bag per run")
     r.add_argument("--hil", default="", help="simulated-HIL profile (preset or JSON); empty = SIL")
-    r.add_argument("--set", default="full", choices=["full", "regression"],
-                   help="regression = the 8 fixed scenarios checked on landing-code PRs")
+    r.add_argument("--set", default="full", choices=["full", "regression", "indoor"],
+                   help="regression = the 8 fixed scenarios checked on landing-code PRs; "
+                        "indoor = --maps warehouse layouts x the 5 indoor tests (Phase 3)")
     r.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
     g = sub.add_parser("aggregate")
     g.add_argument("path")

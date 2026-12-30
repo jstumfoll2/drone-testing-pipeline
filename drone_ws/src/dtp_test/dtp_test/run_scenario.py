@@ -39,6 +39,7 @@ from typing import List, Optional
 
 from dtp_test import compute_cap
 from dtp_test.hil import load_profile
+from dtp_test.indoor import INDOOR_TESTS, generate_indoor_scenario, judge
 from dtp_test.scoring import VEHICLE_RADIUS_M, score_run
 from dtp_test.worldgen import (VEHICLE_INSTANCE, ScenarioSpec, generate_scenario,
                                min_obstacle_distance, write_world)
@@ -61,6 +62,8 @@ PX4_PARAMS = {
     "NAV_RCL_ACT": 0,
     "COM_OF_LOSS_T": 2.0,
     "MPC_XY_VEL_MAX": 5.0,
+    # The SITL "CPU load" is the host's; a busy CI runner or laptop must not block arming.
+    "COM_CPU_MAX": -1.0,
 }
 
 
@@ -141,6 +144,33 @@ def _spawn(cmd, log, env=None, cwd=None):
                             start_new_session=True)
 
 
+INDOOR_PX4_PARAMS = {
+    "EKF2_GPS_CTRL": 0,  # no GPS indoors
+    "EKF2_EV_CTRL": 11,  # fuse external vision: horizontal + vertical position, yaw
+    "EKF2_HGT_REF": 3,  # height from vision
+    "EKF2_MAG_TYPE": 5,  # no magnetometer fusion (steel racks); yaw from mocap
+    "EKF2_EV_DELAY": 0.0,
+}
+
+
+def _indoor_extras(spec: ScenarioSpec, traj, run_dir: str) -> dict:
+    out: dict = {}
+    if spec.geofence:
+        x0, x1, y0, y1, zmax = spec.geofence
+        v = 0.0
+        for _, x, y, z in traj:
+            dx, dy, dz = max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1), max(z - zmax, 0.0)
+            v = max(v, math.sqrt(dx * dx + dy * dy + dz * dz))
+        out["max_fence_violation_m"] = round(v, 3)
+    p = os.path.join(run_dir, "safety.log")
+    if os.path.exists(p):
+        with open(p) as f:
+            for ln in f:
+                if "SAFETY kill_latency_s" in ln:
+                    out["kill_latency_s"] = float(ln.rsplit(" ", 1)[1])
+    return out
+
+
 def _flat(windows) -> str:
     """[(start, dur), ...] -> ROS list parameter text (a no-op window if empty)."""
     vals = [v for w in windows for v in w] or [0.0, 0.0]
@@ -177,7 +207,9 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
     world_sdf = write_world(spec, run_dir)
     world = spec.world_name
     logs = {k: open(os.path.join(run_dir, f"{k}.log"), "w") for k in
-            ("gz", "px4", "agent", "bridge", "detector", "landing", "record", "link", "faults")}
+            ("gz", "px4", "agent", "bridge", "detector", "landing", "record", "link", "faults",
+             "mocap", "safety", "preflight")}
+    indoor = spec.environment == "indoor"
 
     build = os.path.join(px4_dir, "build", "px4_sitl_default")
     env = dict(os.environ)
@@ -202,6 +234,8 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
     params = dict(PX4_PARAMS)
     if profile.px4_faults:
         params["SYS_FAILURE_EN"] = 1
+    if indoor:
+        params.update(INDOOR_PX4_PARAMS)
     link_stats = os.path.join(run_dir, "link_stats.json")
     try:
         procs.append(_spawn(["gz", "sim", "-r", "-s", "--headless-rendering", "-v", "2", world_sdf],
@@ -235,6 +269,10 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
         procs.append(_spawn([os.path.join(build, "bin", "px4"), "-d"], logs["px4"], px4_env, rootfs))
 
         gt = GroundTruth(world, VEHICLE_INSTANCE)
+        if indoor:  # no GPS: motion capture feeds PX4's EKF (external vision)
+            procs.append(_spawn(["ros2", "run", "dtp_test", "mocap_bridge", "--ros-args",
+                                 "-p", f"world:={world}", "-p", f"model:={VEHICLE_INSTANCE}",
+                                 "-p", "use_sim_time:=true"], logs["mocap"], env))
         w = spec.weather
         wind = Wind(world, VEHICLE_INSTANCE, w.wind_mps, w.wind_dir_rad, w.gust_mps,
                     seed=hash((spec.name, run_idx)) & 0xFFFF)
@@ -273,12 +311,17 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
         t = spec.target
         cam_topic = "/dtp/cam_down/image_raw"
         cam = profile.camera
-        if cam.active:
+        loss_s = {"marker_loss_short": 3.0, "marker_loss_long": 12.0}.get(spec.test) if indoor else None
+        if cam.active or loss_s:
             cam_topic = "/dtp/cam_down/image_hil"
             procs.append(_spawn([
                 "ros2", "run", "dtp_test", "sensor_faults", "--ros-args", "-p", "use_sim_time:=true",
                 "-p", f"latency_ms:={cam.latency_ms}", "-p", f"drop:={cam.drop}", "-p", f"seed:={run_idx}",
                 "-p", f"freeze:={_flat(cam.freeze)}", "-p", f"blackout:={_flat(cam.blackout)}",
+                # short: dark 3 s mid-descent; long: dark 12 s from the start of the search
+                *(["-p", f"blackout_on_state:={'descent' if loss_s < 5 else 'search'}",
+                   "-p", f"blackout_after_s:={1.0 if loss_s < 5 else 0.0}",
+                   "-p", f"blackout_dur_s:={loss_s}"] if loss_s else []),
                 "-r", "in:=/dtp/cam_down/image_raw", "-r", f"out:={cam_topic}"], logs["faults"], env))
         cap = (lambda cmd: compute_cap.wrap(cmd, profile.compute)[0]) if profile.compute != "none" else (lambda c: c)
         if profile.compute != "none":
@@ -291,12 +334,34 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "-r", f"image:={cam_topic}", "-r", "camera_info:=/dtp/cam_down/camera_info",
             "-r", "marker_pose:=/dtp/marker/pose", "-r", "marker_detections:=/dtp/marker/detections"]),
             logs["detector"], env))
+        if indoor and spec.geofence:
+            x0, x1, y0, y1, zmax = spec.geofence
+            procs.append(_spawn(["ros2", "run", "dtp_test", "safety_monitor", "--ros-args",
+                                 "-p", "use_sim_time:=true",
+                                 "-p", f"fence_ned:=[{y0:.2f}, {y1:.2f}, {x0:.2f}, {x1:.2f}, {zmax:.2f}]"],
+                                logs["safety"], env))
+        if indoor:
+            pf_json = os.path.join(run_dir, "preflight.json")
+            pf = subprocess.run(["ros2", "run", "dtp_test", "preflight", "--ros-args", "-p", "use_sim_time:=true",
+                                 "-p", "require_mocap:=true", "-p", "require_px4_checks:=false", "-p", f"require_safety:={'true' if spec.geofence else 'false'}",
+                                 "-p", "timeout_s:=120.0", "-p", f"json_out:={pf_json}"],
+                                stdout=logs["preflight"], stderr=subprocess.STDOUT, env=env, timeout=200)
+            with open(pf_json) as f:
+                result["preflight"] = json.load(f)
+            if pf.returncode != 0:
+                raise RuntimeError("pre-flight checklist: NO-GO " + ", ".join(
+                    i["name"] for i in result["preflight"]["items"] if not i["passed"]))
         gx, gy = spec.gps_estimate
         landing = _spawn(cap([
             "ros2", "run", "dtp_landing", "landing", "--ros-args",
             "-p", "use_sim_time:=true", "-p", f"version:={version}",
             "-p", f"target_enu:=[{gx:.3f}, {gy:.3f}, 0.0]",
-            "-p", f"cruise_alt_m:={spec.cruise_alt_m}",
+            "-p", f"cruise_alt_m:={spec.cruise_alt_m}", "-p", f"search_alt_m:={spec.search_alt_m}",
+            # Indoors: hold centre to 4 cm and descend under our control to 0.5 m (5 cm gate).
+            *(["-p", "wait_for_px4_checks:=false", "-p", "centre_tolerance_m:=0.04",
+               "-p", "final_descent_alt_m:=0.5", "-p", "descent_step_m:=0.5",
+               # the site is surveyed to ~0.2 m indoors: search tight, away from the racks
+               "-p", "spiral_max_radius_m:=1.0", "-p", "spiral_step_m:=0.5"] if indoor else []),
             "-p", f"mission_timeout_s:={timeout_s}",
             "-p", f"map_dump_path:={os.path.join(run_dir, 'map.json')}"]), logs["landing"], env)
         procs.append(landing)
@@ -316,6 +381,8 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
         stop_reason = "timeout"
         pending_faults = sorted(profile.px4_faults, key=lambda f: f.at_s)
         fault_log: list = []
+        kill_sent = None
+        high_since = None
         wall_limit = timeout_s * 8 + 300  # guard against a stalled simulator
         gz_proc = procs[0]
         last_sim, last_sim_wall = -1.0, time.time()
@@ -341,6 +408,12 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
                                      env=env, capture_output=True, text=True)
                 fault_log.append({"at_s": round(now - sim_start, 1), "unit": f.unit, "kind": f.kind,
                                   "rc": out.returncode})
+            if indoor and spec.test == "kill_switch" and kill_sent is None and traj:
+                high_since = (high_since or now) if traj[-1][3] > 2.0 else None
+                if high_since is not None and now - high_since > 2.0:
+                    kill_sent = now
+                    subprocess.Popen(["ros2", "topic", "pub", "--once", "/dtp/safety/kill", "std_msgs/msg/Empty",
+                                      "{}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if now - last_wind >= 0.5:
                 wind.update()
                 last_wind = now
@@ -357,6 +430,12 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
                 settle = now
                 while gt.snapshot()[1] - settle < 2.0 and time.time() - started < wall_limit:
                     time.sleep(0.2)
+                if indoor:  # a safety abort hands over to the monitor: wait for it to land
+                    while gt.snapshot()[1] - settle < 45.0 and time.time() - started < wall_limit:
+                        tr = gt.snapshot()[0]
+                        if tr and tr[-1][3] < 0.3 and (len(tr) < 20 or math.dist(tr[-1][1:], tr[-20][1:]) < 0.1):
+                            break
+                        time.sleep(0.5)
                 break
             if now - sim_start > timeout_s + 60:
                 break
@@ -373,7 +452,8 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
                         pass
         landed = bool(traj) and traj[-1][3] < 0.4 and (
             len(traj) < 20 or math.dist(traj[-1][1:], traj[-20][1:]) < 0.2)
-        score = score_run(spec, traj, landed, None if mission is None else mission.get("mission_ok"))
+        score = score_run(spec, traj, landed, None if mission is None else mission.get("mission_ok"),
+                          success_radius=spec.success_radius_m)
         if stop_reason.startswith("simulator") and score.outcome != "collision":
             # Physics blew up for a reason other than a collision we can see: not a landing result.
             result["error"] = f"{stop_reason} at sim {now - (sim_start or now):.1f}s"
@@ -383,6 +463,7 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             "wall_duration_s": round(time.time() - started, 1),
             "rtf": round((now - (sim_start or now)) / max(1e-6, time.time() - started), 3),
             "score": score.to_dict(),
+            **(_indoor_extras(spec, traj, run_dir) if indoor else {}),
             **({"px4_faults_injected": fault_log} if profile.px4_faults else {}),
             "mission": mission,
             "spec": spec.to_dict(),
@@ -403,10 +484,12 @@ def run(spec: ScenarioSpec, version: str, run_idx: int, out_dir: str, px4_dir: s
             with open(link_stats) as f:
                 result["link_stats"] = json.load(f)
         with open(os.path.join(run_dir, "faults.log")) as f:
-            lines = [ln for ln in f if "FAULTS " in ln]
+            lines = [ln for ln in f if "FAULTS {" in ln]
         if lines:
             result["camera_fault_counts"] = json.loads(lines[-1].split("FAULTS ", 1)[1])
 
+    if indoor and "score" in result:
+        result["indoor"] = judge(spec, result)
     path = os.path.join(out_dir, f"{name}.json")
     with open(path, "w") as f:
         json.dump(result, f, indent=1)
@@ -427,6 +510,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
     ap.add_argument("--timeout", type=float, default=240.0, help="mission timeout, sim seconds")
     ap.add_argument("--keep", action="store_true", help="keep generated textures/models")
+    ap.add_argument("--indoor", type=int, default=None, help="indoor layout id (Phase 3) instead of --map")
+    ap.add_argument("--test", default="landing", choices=INDOOR_TESTS, help="indoor test case")
     ap.add_argument("--hil", default="", help="simulated-HIL profile: preset name (dtp_test.hil.PRESETS) or JSON")
     ap.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
                     help="record an MCAP flight bag (state topics; 'images' adds camera frames)")
@@ -436,11 +521,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(a.spec) as f:
             spec = ScenarioSpec.from_dict(json.load(f))
     else:
-        spec = generate_scenario(a.map, a.scenario)
+        spec = (generate_indoor_scenario(a.indoor, a.test) if a.indoor is not None
+                else generate_scenario(a.map, a.scenario))
     res = run(spec, a.version, a.run, a.out, a.px4_dir, a.timeout, a.keep, a.record, a.hil)
     s = res.get("score", {})
     print(f"[dtp] {res['name']}: {s.get('outcome', 'ERROR')} ({s.get('detail', res.get('error'))}) "
           f"err={s.get('landing_error_m')} sim={res.get('sim_duration_s')}s rtf={res.get('rtf')}")
+    if "indoor" in res:
+        print(f"[dtp] indoor test {res['indoor']['test']}: {'PASS' if res['indoor']['passed'] else 'FAIL'} "
+              f"({res['indoor']['why']})")
     return 0 if "error" not in res else 2
 
 
