@@ -2,6 +2,11 @@
 
   campaign run --shard 3 --of 20 --versions v1,v2,v3 --runs 1 --out results/landing
   campaign aggregate results/landing          # writes summary.json and summary.md
+  campaign run --set regression --out results/regress && campaign check results/regress
+
+The regression set is 8 fixed scenarios that separate the versions (most V1
+flights collide, a few V2 flights collide, V3 lands all of them in the reference
+campaign); ``check`` fails if a version drops below its floor.
 
 Default campaign mirrors arXiv 2505.12176: 10 maps x 10 scenarios (half adverse),
 each flown by every version ``--runs`` times.
@@ -28,15 +33,25 @@ PAPER_SIL = {
 }
 
 
-def jobs(maps: int, spm: int, versions: List[str], runs: int):
-    return [(m, s, v, r) for m in range(maps) for s in range(spm) for r in range(runs) for v in versions]
+# (map, scenario) pairs. Reference outcomes from the first CI campaign (V1/V2/V3):
+# m00s00 C/S/S, m00s07 C/S/S, m01s04 S/C/S, m02s03 S/S/S, m03s05 C/S/S,
+# m06s09 C/C/S, m07s02 C/C/S, m08s05 C/S/S  ->  V1 2/8, V2 5/8, V3 8/8.
+REGRESSION_SET = [(0, 0), (0, 7), (1, 4), (2, 3), (3, 5), (6, 9), (7, 2), (8, 5)]
+# Floors leave one flight of margin for run-to-run variation (wind gusts, timing).
+REGRESSION_FLOORS = {"v2": {"min_success": 4}, "v3": {"min_success": 7, "max_collision": 1}}
+
+
+def jobs(maps: int, spm: int, versions: List[str], runs: int, scenario_set: str = "full"):
+    pairs = (REGRESSION_SET if scenario_set == "regression"
+             else [(m, s) for m in range(maps) for s in range(spm)])
+    return [(m, s, v, r) for m, s in pairs for r in range(runs) for v in versions]
 
 
 def cmd_run(a) -> int:
     from dtp_test.run_scenario import run
     from dtp_test.worldgen import generate_scenario
 
-    all_jobs = jobs(a.maps, a.spm, a.versions.split(","), a.runs)
+    all_jobs = jobs(a.maps, a.spm, a.versions.split(","), a.runs, a.set)
     mine = all_jobs[a.shard::a.of]
     print(f"[dtp] shard {a.shard}/{a.of}: {len(mine)} of {len(all_jobs)} runs", flush=True)
     failures = 0
@@ -46,7 +61,7 @@ def cmd_run(a) -> int:
         if os.path.exists(out) and not a.force:
             continue
         for attempt in range(2):  # retry infrastructure errors once
-            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False)
+            res = run(spec, v, r, a.out, a.px4_dir, a.timeout, False, a.record)
             if "error" not in res:
                 break
         sc = res.get("score", {})
@@ -139,6 +154,36 @@ def cmd_aggregate(a) -> int:
     return 0
 
 
+def check_regression(summary: dict, floors: dict = REGRESSION_FLOORS) -> List[str]:
+    """Return the list of floor violations (empty = pass)."""
+    problems = []
+    for v, f in floors.items():
+        s = summary.get(v)
+        if s is None:
+            problems.append(f"{v}: no results")
+            continue
+        succ = round(s["success_pct"] * s["runs"] / 100)
+        coll = round(s["collision_pct"] * s["runs"] / 100)
+        runs_per = max(1, s["runs"] // len(REGRESSION_SET))
+        if "min_success" in f and succ < f["min_success"] * runs_per:
+            problems.append(f"{v}: {succ}/{s['runs']} successes, floor {f['min_success'] * runs_per}")
+        if "max_collision" in f and coll > f["max_collision"] * runs_per:
+            problems.append(f"{v}: {coll} collisions, ceiling {f['max_collision'] * runs_per}")
+        if s.get("infra_errors"):
+            problems.append(f"{v}: {s['infra_errors']} runs failed for infrastructure reasons")
+    return problems
+
+
+def cmd_check(a) -> int:
+    summary = aggregate(load_results(a.path))
+    print(markdown(summary))
+    problems = check_regression(summary)
+    for p in problems:
+        print(f"[dtp] REGRESSION: {p}")
+    print("[dtp] regression check " + ("FAILED" if problems else "passed"))
+    return 1 if problems else 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -152,13 +197,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--out", default="results/landing")
     r.add_argument("--timeout", type=float, default=240.0)
     r.add_argument("--force", action="store_true")
+    r.add_argument("--record", nargs="?", const="state", default="", choices=["", "state", "images"],
+                   help="record an MCAP flight bag per run")
+    r.add_argument("--set", default="full", choices=["full", "regression"],
+                   help="regression = the 8 fixed scenarios checked on landing-code PRs")
     r.add_argument("--px4-dir", default=os.path.expanduser(os.environ.get("PX4_DIR", "~/PX4-Autopilot")))
     g = sub.add_parser("aggregate")
     g.add_argument("path")
+    c = sub.add_parser("check", help="aggregate and enforce the regression floors")
+    c.add_argument("path")
     a = ap.parse_args(argv)
     if a.cmd == "run":
         os.makedirs(a.out, exist_ok=True)
         return cmd_run(a)
+    if a.cmd == "check":
+        return cmd_check(a)
     return cmd_aggregate(a)
 
 

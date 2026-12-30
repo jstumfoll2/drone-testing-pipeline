@@ -25,6 +25,7 @@ setup(
             "smoke_flight = dtp_test.smoke_flight:main",
             "run_scenario = dtp_test.run_scenario:main",
             "campaign = dtp_test.campaign:main",
+            "flight_report = dtp_test.flight_report:main",
         ],
     },
 )

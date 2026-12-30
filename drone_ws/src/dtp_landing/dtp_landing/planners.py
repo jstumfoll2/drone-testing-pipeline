@@ -329,10 +329,10 @@ class GlobalRRTStarPlanner(_MapPlannerBase):
 
 def make_planner(version: str):
     v = version.lower()
-    if v == "v1":
+    if v in ("v1", "pld"):  # pld = V1 search + PX4's own precision landing
         return None
     if v == "v2":
         return LocalAStarPlanner()
     if v == "v3":
         return GlobalRRTStarPlanner()
-    raise ValueError(f"unknown landing system version {version!r} (expected v1, v2 or v3)")
+    raise ValueError(f"unknown landing system version {version!r} (expected v1, v2, v3 or pld)")

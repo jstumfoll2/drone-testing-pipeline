@@ -1,0 +1,119 @@
+name: landing-regression
+
+# Flies the 8-scenario regression set (dtp_test.campaign.REGRESSION_SET) with
+# every landing version on pull requests that touch the landing, perception or
+# scenario code, and fails if V2 or V3 drop below their floors. Each flight is
+# recorded to an MCAP bag, uploaded with the results for review in Foxglove or
+# with `ros2 run dtp_test flight_report <bag>`.
+
+on:
+  pull_request:
+    paths:
+      - "drone_ws/src/dtp_landing/**"
+      - "drone_ws/src/dtp_perception/**"
+      - "drone_ws/src/dtp_test/dtp_test/run_scenario.py"
+      - "drone_ws/src/dtp_test/dtp_test/worldgen.py"
+      - "drone_ws/src/dtp_test/dtp_test/scoring.py"
+      - ".github/workflows/landing-regression.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: landing-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PX4_DIR: /home/runner/PX4-Autopilot
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  PYTHONNOUSERSITE: "1"
+
+jobs:
+  build:
+    name: Build PX4 and the workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ros-gz
+        with:
+          github-token: ${{ github.token }}
+      - name: Make sure PX4 was built with Gazebo support
+        run: bash scripts/ensure_px4_gz_build.sh
+      - name: Build workspace
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          mkdir -p drone_ws/src/third_party
+          vcs import --skip-existing drone_ws/src < dtp.repos
+          cd drone_ws
+          colcon build --packages-up-to dtp_bringup microxrcedds_agent \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+          tar czf /tmp/ws-install.tgz install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regress-ws-install
+          path: /tmp/ws-install.tgz
+          retention-days: 1
+
+  fly:
+    name: Fly ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ros-gz
+        with:
+          github-token: ${{ github.token }}
+          px4-build: "false"
+      - name: Rebuild PX4 SITL if the cache missed
+        run: bash scripts/ensure_px4_gz_build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: regress-ws-install
+          path: /tmp
+      - name: Fly the regression set
+        run: |
+          tar xzf /tmp/ws-install.tgz -C drone_ws
+          source /opt/ros/jazzy/setup.bash
+          source drone_ws/install/setup.bash
+          ros2 run dtp_test campaign run --set regression --shard ${{ matrix.shard }} --of 4 \
+            --record --out results/regress
+          for b in results/regress/runs/*/bag; do
+            echo "=== $b ==="; ros2 run dtp_test flight_report "$b" || true
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regress-results-${{ matrix.shard }}
+          path: |
+            results/regress/*.json
+            results/regress/runs/*/landing.log
+            results/regress/runs/*/trajectory.csv
+            results/regress/runs/*/bag
+          retention-days: 14
+
+  check:
+    name: Check floors
+    needs: fly
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install numpy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regress-results-*
+          path: results/regress
+          merge-multiple: true
+      - name: Check
+        working-directory: drone_ws/src/dtp_test
+        run: |
+          python -c "import sys; sys.argv=['campaign','check','../../../results/regress']; \
+            from dtp_test.campaign import main; sys.exit(main())" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit ${PIPESTATUS[0]}

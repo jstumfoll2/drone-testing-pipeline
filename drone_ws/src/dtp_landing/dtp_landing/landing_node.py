@@ -10,6 +10,10 @@ Publishes:
   /dtp/landing/state      std_msgs/String, the mission state on every change
   /dtp/landing/result     std_msgs/String, JSON summary once the mission ends
 
+Version "pld" is the PX4 precision-landing baseline: V1's search and marker
+validation, then PX4's own AUTO_PRECLAND mode fed with the marker position as
+MAVLink LANDING_TARGET (``mavlink_target_port``, PX4 SITL onboard link 14580).
+
 Parameters set the version, the GPS estimate of the landing site and mission tuning.
 Run with use_sim_time:=true in simulation; all timeouts are in vehicle time.
 """
@@ -35,6 +39,7 @@ from std_msgs.msg import String
 from dtp_landing.geometry import (DOWN_CAM_OPTICAL_TO_FRD, FWD_CAM_OPTICAL_TO_FRD,
                                   camera_points_to_ned, enu_to_ned, yaw_from_quat_wxyz)
 from dtp_landing.mission import Mission, MissionConfig, State, straight_line_planner
+from dtp_landing.mavlink_lite import LandingTargetSender
 from dtp_landing.planners import make_planner
 
 
@@ -55,6 +60,7 @@ class LandingNode(Node):
         super().__init__("landing")
         p = self.declare_parameter
         p("version", "v1")
+        p("mavlink_target_port", 14580)  # PX4 onboard MAVLink link (pld baseline)
         p("target_enu", [0.0, 0.0, 0.0])  # GPS estimate of the landing site, world ENU
         p("cruise_alt_m", 10.0)
         p("search_alt_m", 8.0)
@@ -76,7 +82,10 @@ class LandingNode(Node):
                             cruise_alt_m=float(g("cruise_alt_m")),
                             search_alt_m=float(g("search_alt_m")),
                             cruise_speed_mps=float(g("cruise_speed_mps")),
-                            mission_timeout_s=float(g("mission_timeout_s")))
+                            mission_timeout_s=float(g("mission_timeout_s")),
+                            precland_handover=self.version == "pld")
+        self.lt_sender = (LandingTargetSender(("127.0.0.1", int(g("mavlink_target_port"))))
+                          if self.version == "pld" else None)
         self.map_planner = make_planner(self.version)
         planner = self.map_planner.plan if self.map_planner is not None else straight_line_planner
         self.mission = Mission(cfg, planner=planner,
@@ -293,6 +302,16 @@ class LandingNode(Node):
                                    f"({self.mission.log[-1][1] if self.mission.log else ''})")
             self.state_pub.publish(String(data=self.last_state.value))
 
+        if cmd.kind == "precland":
+            if cmd.position_ned is not None:
+                self.lt_sender.send(cmd.position_ned)
+            in_precland = s.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_PRECLAND
+            if not in_precland and now - self.last_cmd_t > 1.0:
+                # main mode AUTO (4), sub mode PRECLAND (9)
+                self._command(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, param1=1.0, param2=4.0, param3=9.0)
+                self.last_cmd_t = now
+            self.land_sent = True
+            return
         if cmd.kind in ("land", "failsafe"):
             if not self.land_sent or now - self.last_cmd_t > 2.0:
                 self._command(VehicleCommand.VEHICLE_CMD_NAV_LAND,
@@ -340,6 +359,7 @@ class LandingNode(Node):
             "version": self.version,
             "mission_ok": ok,
             "final_state": self.mission.state.value,
+            "landing_targets_sent": None if self.lt_sender is None else self.lt_sender.sent,
             "failure_reason": self.mission.failure_reason,
             "final_position_ned": [round(float(v), 3) for v in self.pos],
             "marker_estimate_ned": None if m is None else [round(float(v), 3) for v in m],
